@@ -51,6 +51,14 @@ It is early research code: the package has no runtime dependencies, nothing here
 
 **Contents:** [In plain words](#in-plain-words) · [What's inside](#whats-inside) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Why ReflexMesh?](#why-reflexmesh) · [Routing in depth](#routing-in-depth) · [The execution runtime](#the-execution-runtime-experimental) · [Evidence and experiments](#evidence-and-experiments) · [Status](#status) · [Direction and documents](#direction-and-documents) · [Running](#running) · [Checks](#checks) · [JevRouter setup](#jevrouter-v02) · [Reference](#reference) · [Troubleshooting](#troubleshooting)
 
+## Windows Workbench preview
+
+The installable Windows x64 operator path is under development. The build
+recipe assembles a private Python runtime, pinned browser stack and fallback
+Chromium, with a native setup/configuration window and local session controls.
+See [build and device acceptance](docs/guides/windows-workbench.md); an
+installer candidate is not a passed Windows or live-site acceptance.
+
 ## In plain words
 
 ### The problem

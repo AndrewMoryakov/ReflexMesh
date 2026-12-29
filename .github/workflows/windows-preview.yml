@@ -1,0 +1,42 @@
+name: Windows installer preview
+on:
+  push:
+    branches: ['feat/windows-workbench']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Install build compiler
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed' }
+      - name: Build offline setup
+        shell: pwsh
+        run: python packaging/windows/build.py
+      - name: Install and verify actual candidate
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\ReflexMesh-Setup-*-x64.exe | Select-Object -First 1
+          if (-not $setup) { throw 'Setup missing' }
+          & packaging/windows/verify-installed.ps1 -Installer $setup.FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReflexMesh-Windows-x64
+          path: |
+            dist/ReflexMesh-Setup-*-x64.exe
+            dist/ReflexMesh-Setup-*-x64.exe.sha256
+          if-no-files-found: error

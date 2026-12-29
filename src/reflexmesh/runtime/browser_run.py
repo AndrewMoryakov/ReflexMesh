@@ -762,21 +762,27 @@ class BrowserRun:
             except importlib.metadata.PackageNotFoundError:
                 return None
 
-        soh_commit = None
-        try:
-            import systemone_harness
+        def vcs_commit(name):
+            try:
+                direct = json.loads(importlib.metadata.distribution(name).read_text("direct_url.json") or "{}")
+                return (direct.get("vcs_info") or {}).get("commit_id")
+            except Exception:
+                return None
 
-            root = Path(systemone_harness.__file__).resolve().parent.parent
-            soh_commit = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True,
-                                        text=True, timeout=5).stdout.strip() or None
-        except Exception:
-            pass
-        browser_use_commit = None
-        try:  # present when installed from a git URL: the commit that was actually installed
-            direct = json.loads(importlib.metadata.distribution("browser-use").read_text("direct_url.json") or "{}")
-            browser_use_commit = (direct.get("vcs_info") or {}).get("commit_id")
-        except Exception:
-            pass
+        # A packaged install comes from a pinned Git URL (PEP 610); Git itself
+        # and a source checkout are deliberately not required on the target PC.
+        soh_commit = vcs_commit("systemone-harness")
+        if soh_commit is None:
+            try:  # Existing editable checkout developer workflow.
+                import systemone_harness
+
+                root = Path(systemone_harness.__file__).resolve().parent.parent
+                if (root / ".git").exists():
+                    soh_commit = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True,
+                                                text=True, timeout=5).stdout.strip() or None
+            except Exception:
+                pass
+        browser_use_commit = vcs_commit("browser-use")
         return {"reflexmesh": version("reflexmesh"),
                 "browser_use": {"version": version("browser-use"), "commit": browser_use_commit,
                                 "pinned_commit": BROWSER_USE_PIN, "matches_pin": browser_use_commit == BROWSER_USE_PIN},
