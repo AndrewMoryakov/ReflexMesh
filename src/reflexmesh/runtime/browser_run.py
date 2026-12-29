@@ -707,8 +707,10 @@ class BrowserRun:
 
     def __init__(self, task: BrowserTask, *, chrome: str | None, provider_factory, action_provider: str,
                  out_dir: Path | None = None, sandbox: bool = True, headless: bool = True,
-                 attempt_id: str | None = None, checks: dict | None = None, chain=None, format_retries: int = 0):
+                 attempt_id: str | None = None, checks: dict | None = None, chain=None, format_retries: int = 0,
+                 attachment=None):
         self.task, self.chrome = task, chrome
+        self.attachment = attachment
         self.format_retries = format_retries   # asking a model again after a malformed reply (mode chat only)
         self.chain = chain             # a TaskChain when run by BrowserCore (handoff in the same session)
         self.retained = False          # the session outlives this attempt, handed to the chain
@@ -743,6 +745,12 @@ class BrowserRun:
                 importlib.metadata.version(module.replace("_", "-"))
             except importlib.metadata.PackageNotFoundError:
                 return f"{module}_not_installed"
+        if self.attachment is not None:
+            if self.chrome is not None:
+                return "attachment_conflicting_launch"
+            if importlib.metadata.version("browser-use") != "0.13.10":
+                return "attachment_backend_version_unsupported"
+            return None
         if not self.chrome or not Path(self.chrome).exists():
             return "chromium_not_found"
         return None
@@ -775,10 +783,12 @@ class BrowserRun:
                 "systemone_harness": {"version": version("systemone-harness"), "commit": soh_commit,
                                       "pinned_commit": SOH_PIN, "matches_pin": soh_commit == SOH_PIN},
                 "chromium": chrome_version(self.chrome) if self.chrome and Path(self.chrome).exists() else None,
-                "chromium_sandbox": self.sandbox, "headless": self.headless,
+                "session_mode": "attached" if self.attachment is not None else "launched",
+                "chromium_sandbox": self.sandbox if self.attachment is None else None,
+                "headless": self.headless if self.attachment is None else None,
                 "decision_provider": {"kind": self.action_provider, "config_id": self.config_id,
                                       "requested_model": self.requested_model},
-                "capabilities": dict(CAPABILITIES)}
+                "capabilities": {**CAPABILITIES, **({"switch_tab": False} if self.attachment is not None else {})}}
 
     # ── the attempt ──
     def run(self) -> dict:
@@ -798,6 +808,8 @@ class BrowserRun:
         refusal result, or None when the attempt may start."""
         task, chain = self.task, self.chain
         started = self.started = chain.started if chain is not None else time.monotonic()
+        if self.attachment is not None and self.action_provider != "script" and not self.attachment.allow_model_observations:
+            return self._refusal("blocked", "policy_denied", {"detail": "attached_model_observations_not_authorized"})
         unsupported = task.criteria_unsupported(frozenset(self.checks))
         if unsupported:
             return self._refusal("blocked", "unsupported_criterion", {"criteria": list(unsupported)})
@@ -853,6 +865,7 @@ class BrowserRun:
                                   "max_model_calls": task.limits.max_model_calls})
         self.journal.emit("attempt_started", attempt_id=self.attempt_id, provider=self.action_provider,
                           config_id=self.config_id, requested_model=self.requested_model,
+                          session_mode="attached" if self.attachment is not None else "launched",
                           **({"chain_id": chain.chain_id, "parent_attempt_id": chain.parent(),
                               "owner_epoch": chain.owner_epoch, "session_id": chain.session_id}
                              if chain is not None else {}))
@@ -873,14 +886,14 @@ class BrowserRun:
             self.adapter, chain.session = chain.session, None
         else:
             self.adapter = GenericBrowserAdapter(self.task, chrome=self.chrome, sandbox=self.sandbox,
-                                                 headless=self.headless)
+                                                 headless=self.headless, attachment=self.attachment, download_parent=self.out_dir)
         # The slot ledger and the task revision are this attempt's: a continued session is rebound to them.
         self.adapter.rebind_task(self.task)
         self.adapter.bind_runtime(self.registry, self.slot_evidence.sink)
         controlled = BrowserControlledEnvironment(self.adapter, self.gate, self.journal, self.task)
         controlled.verifier = self.verifier
         # A restart is a first navigation in the same session: through the same gate, budget and journal.
-        controlled.continued = continued and not self.restart
+        controlled.continued = (continued or self.attachment is not None) and not self.restart
         if chain is not None:
             controlled.restore(chain.carry)
         if continued and self.restart:
@@ -1116,7 +1129,7 @@ class BrowserRun:
             if terminal_at is not None and time.monotonic() - terminal_at > GRACE_SECONDS and not notes["watchdog_kill"]:
                 notes["watchdog_kill"] = True
                 if self.adapter is not None:
-                    if not self.retained:
+                    if not self.retained and self.attachment is None:
                         # The driver's own stop can wait behind the call that hangs; the processes do not. With them
                         # gone the hung call fails on the dropped connection and the loop can finish (M5: a first
                         # navigation held an attempt with a 240 s limit for 30 minutes).
@@ -1133,7 +1146,7 @@ class BrowserRun:
         """A closed browser's children can outlive the close by moments. The verdict below reads "no process left"
         once, so give them a bounded time first; one that stays keeps ownership unknown, and the trace names the wait."""
         adapter = self.adapter
-        if adapter is None or not adapter.closed:
+        if adapter is None or not adapter.closed or self.attachment is not None:
             return
         started = time.monotonic()
         first = leftover = processes_using(adapter.profile_dir)
@@ -1148,7 +1161,9 @@ class BrowserRun:
         """Read each registered check once the browser can send nothing more; judge its criteria, settle action
         effects, and return the repeat verdict (None when no check decides it)."""
         adapter = self.adapter
-        stopped = bool(notes.get("worker_stopped")) and (adapter is None or adapter.closed)
+        # Detaching from an external browser is not evidence that the browser
+        # stopped generating effects; never settle registered checks on that premise.
+        stopped = self.attachment is None and bool(notes.get("worker_stopped")) and (adapter is None or adapter.closed)
         if not self._claimed or not stopped:
             return None
         evidence, verdicts = {}, []
@@ -1210,6 +1225,10 @@ class BrowserRun:
         CDP on a loopback port has no authentication, so a client connecting between two looks is not excluded;
         the reason says so."""
         adapter = self.adapter
+        if self.attachment is not None:
+            return {"status": "unknown", "observed_at": None, "evidence_refs": [],
+                    "scope": "externally_owned_browser",
+                    "reason": "The runtime leases its own CDP access, not the owner’s browser; external input and effects cannot be excluded."}
         if adapter is None or adapter.session is None:
             return None
         facts, seen = adapter.session, adapter.controllers
@@ -1267,6 +1286,9 @@ class BrowserRun:
             reason = out["reason"]
             if reason in ("stale_loop", "no_progress", "lease_expired"):
                 return "incomplete", "needs_handoff", reason
+            if reason in ("attachment_unavailable", "attachment_scope_changed", "attachment_changed",
+                          "attachment_busy", "attachment_restart_unsupported"):
+                return "blocked", reason, None
             if reason in STOP_CODES:
                 return STOP_CODES[reason], reason, None
             return "failed", "executor_error", None
@@ -1464,7 +1486,18 @@ class BrowserRun:
             return {"status": "not_created"}
         if self.retained:
             # Handed to the chain: the browser stays open under its lease; the chain closes it.
-            return {"status": "retained", "session_id": self.chain.session_id, "profile_removed": False}
+            return {"status": "retained", "session_id": self.chain.session_id, "profile_removed": False,
+                    **({"browser_owned": False, "download_dir": str(adapter.download_dir.resolve())
+                         if adapter.download_dir is not None else None} if self.attachment is not None else {})}
+        if self.attachment is not None:
+            try:
+                adapter.close()
+            except Exception:
+                pass
+            return {"status": "detached" if adapter.detach_verified else "unknown",
+                    "profile_removed": False, "browser_owned": False,
+                    "connection_quarantined": not adapter.detach_verified,
+                    "download_dir": str(adapter.download_dir.resolve()) if adapter.download_dir is not None else None}
         profile = adapter.profile_dir
         try:
             adapter.close()

@@ -108,6 +108,11 @@ def main(argv: list[str] | None = None) -> int:
     bserve.add_argument("--headed", action="store_true", help="show the browser windows (default: headless)")
     bserve.add_argument("--lease-seconds", type=float, default=60.0,
                         help="how long a handed-over session waits for resume (capped by the task deadline)")
+    for attach_parser in (brun, bserve):
+        attach_parser.add_argument("--attach-cdp", metavar="URL", help="borrow an existing dedicated, single-tab browser at http://127.0.0.1:PORT")
+        attach_parser.add_argument("--attach-target", metavar="ID", help="full page target ID from /json/list; required with --attach-cdp")
+        attach_parser.add_argument("--allow-attached-model", action="store_true",
+                            help="explicitly permit sending authenticated page observations to the selected decision provider")
     for name, text in (("submit", "send a browser-task/0.1 to a running service"),
                        ("resume", "send a continuation (token, parent_attempt_id, operation, mode, ...)"),
                        ("cancel", "cancel a chain"), ("status", "list the service's chains"),
@@ -118,6 +123,11 @@ def main(argv: list[str] | None = None) -> int:
             client.add_argument("--input", default="-", metavar="FILE")
         if name == "cancel":
             client.add_argument("--chain-id", required=True)
+    bdownload = browser_sub.add_parser("inspect-download", help="observe a named local file after a one-shot attach run")
+    bdownload.add_argument("--run-dir", required=True, metavar="DIR")
+    bdownload.add_argument("--file", required=True, metavar="NAME", help="one exact downloaded filename, not a path")
+    bdownload.add_argument("--sha256", metavar="HEX", help="optional trusted expected digest (not a document identity check)")
+    bdownload.add_argument("--wait-seconds", type=float, default=10.0, help="bounded stability wait, 0.2–30 seconds")
     bview = browser_sub.add_parser("view", help="read-only local page: who decided each step, what, and how long it took")
     bview.add_argument("--run-dir", required=True, metavar="DIR", help="a run's output directory (may be still running)")
     bview.add_argument("--port", type=int, default=8780, help="loopback port; 0 picks a free one")
@@ -132,6 +142,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             from reflexmesh.runtime.cli import run_execution
             return run_execution(args)
+        if args.command == "browser" and args.browser_command == "inspect-download":
+            from reflexmesh.runtime.browser_download import run_inspect_download
+            return run_inspect_download(args)
         if args.command == "browser" and args.browser_command == "view":
             from reflexmesh.runtime.browser_view import serve as serve_view
             return serve_view(args)

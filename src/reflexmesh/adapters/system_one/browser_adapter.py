@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ from urllib.parse import urljoin, urlsplit
 
 from reflexmesh.contracts.browser import BrowserTask, READ_OPERATIONS, canonical_origin
 from reflexmesh.runtime.runner import RuntimeStop
+from reflexmesh.runtime.browser_attachment import AttachmentLease, BrowserAttachment
 from reflexmesh.text.slots import PreparedTextCommand, SlotRegistry
 
 BLANK_URLS = ("", "about:blank")
@@ -38,6 +40,7 @@ PROFILE_PREFIX = "browser-use-user-data-dir-reflexmesh-"
 MAX_ELEMENTS = 200
 MAX_TEXT_CHARS = 8000
 KILLED_CALL_SECONDS = 2.0   # each call into the driver after the watchdog stopped it
+ATTACH_DETACH_SECONDS = 7.0  # Browser Use stop also drains its event bus (up to 5 s)
 MAX_NAME = 80
 TEXT_INPUT_TYPES_EXCLUDED = {"checkbox", "radio", "button", "submit", "reset", "file", "image", "range", "color",
                              "hidden"}
@@ -256,9 +259,29 @@ def _backend_class():
             from browser_use import Tools
             from browser_use.browser import BrowserProfile, BrowserSession
 
-            profile = BrowserProfile(headless=self.headless, executable_path=self.executable_path,
-                                     user_data_dir=self.user_data_dir, **self.profile_options)
-            self._session = BrowserSession(browser_profile=profile)
+            if self.cdp_url:
+                # Explicitly borrowed browser: do not restore/save its storage, grant
+                # permissions, launch a process or take ownership of a profile.
+                # Browser Use 0.13.10's validator turns explicit None into a
+                # temporary profile; that would enable StorageStateWatchdog.
+                # Construct using scratch we own, then remove the profile
+                # reference before any startup event (pydantic assignment
+                # would create another directory). Never point it at Chrome's
+                # real profile. BrowserSession itself reconstructs the profile.
+                with tempfile.TemporaryDirectory(prefix=PROFILE_PREFIX) as scratch:
+                    profile = BrowserProfile(cdp_url=self.cdp_url, is_local=False, keep_alive=True,
+                                             permissions=[], storage_state=None, user_data_dir=scratch,
+                                             **self.profile_options)
+                    self._session = BrowserSession(browser_profile=profile, cdp_url=self.cdp_url, is_local=False)
+                    resolved = self._session.browser_profile
+                    object.__setattr__(resolved, "user_data_dir", None)
+                    if (resolved.user_data_dir is not None or resolved.storage_state is not None or
+                            resolved.permissions or not resolved.keep_alive or self._session.is_local):
+                        raise RuntimeStop("adapter_contract_unsupported")
+            else:
+                profile = BrowserProfile(headless=self.headless, executable_path=self.executable_path,
+                                         user_data_dir=self.user_data_dir, **self.profile_options)
+                self._session = BrowserSession(browser_profile=profile)
             await self._session.start()
             self._tools = Tools()
             self._action_model = self._tools.registry.create_action_model()
@@ -269,15 +292,26 @@ def _backend_class():
 class GenericBrowserAdapter:
     """SystemOneHarness `Environment` plus the prepared-command protocol, for any DOM site."""
 
-    def __init__(self, task: BrowserTask, *, chrome: str, profile_dir: str | None = None,
-                 sandbox: bool = True, headless: bool = True):
+    def __init__(self, task: BrowserTask, *, chrome: str | None, profile_dir: str | None = None,
+                 sandbox: bool = True, headless: bool = True, attachment: BrowserAttachment | None = None,
+                 download_parent: Path | None = None):
         self.task = task
         self.chrome, self.sandbox, self.headless = chrome, sandbox, headless
-        self._own_profile = profile_dir is None
+        self.attachment = attachment
+        self._attachment_lock = threading.RLock()
+        self._attachment_ws: str | None = None
+        self._attachment_lease: AttachmentLease | None = None
+        self.detach_verified = False
+        self._download_parent = download_parent
+        self.download_dir: Path | None = None
+        if attachment is not None and (profile_dir is not None or chrome is not None):
+            raise ValueError("attached browser does not accept a profile or executable")
+        self._own_profile = attachment is None and profile_dir is None
         # Browser Use 0.13.10 copies any other Chrome profile into /tmp and never removes the copy.
         # This marker in the directory name is what makes it use (and leave) the directory as given.
-        self.profile_dir = profile_dir or tempfile.mkdtemp(prefix=PROFILE_PREFIX)
-        os.chmod(self.profile_dir, 0o700)
+        self.profile_dir = None if attachment is not None else (profile_dir or tempfile.mkdtemp(prefix=PROFILE_PREFIX))
+        if self.profile_dir is not None:
+            os.chmod(self.profile_dir, 0o700)
         self.backend = None
         self._allowed = frozenset(task.allowed_origins)
         self._registry: SlotRegistry | None = None
@@ -308,30 +342,50 @@ class GenericBrowserAdapter:
         self._allowed = frozenset(task.allowed_origins)
         if self.backend is not None:
             self.backend.start_url = task.start_url
+            if self.attachment is not None and getattr(self.backend, "_session", None) is not None:
+                self.backend._session.browser_profile.allowed_domains = sorted(self._allowed)
 
     def capabilities(self) -> dict:
-        return dict(CAPABILITIES)
+        return {**CAPABILITIES, **({"switch_tab": False} if self.attachment is not None else {})}
 
     # ── lifecycle ──
     def _ensure_backend(self):
+        if self.closed or self._killed:
+            raise RuntimeStop("attachment_changed" if self.attachment is not None else "executor_unavailable")
         if self.backend is None:
+            if self.attachment is not None:
+                with self._attachment_lock:
+                    if self.closed or self._killed:
+                        raise RuntimeStop("attachment_changed")
+                    self._attachment_lease = AttachmentLease(self.attachment.port)
+                self._attachment_ws = self.attachment.resolve(self._allowed)
+                # Fresh private directory for native downloads; never clear
+                # it, even after detach or failure. The operator verifies files.
+                self.download_dir = Path(tempfile.mkdtemp(prefix="downloads-", dir=self._download_parent))
             options = {"chromium_sandbox": self.sandbox, "enable_default_extensions": False,
                        "highlight_elements": False, "captcha_solver": False, "auto_download_pdfs": False,
                        "allowed_domains": sorted(self._allowed),
                        # Out-of-process frames of other sites are not read at all; content of any other-origin frame is
                        # also dropped in `observe`, which is the rule (an other-origin frame of the same site is in-process).
                        "cross_origin_iframes": False}
+            if self.attachment is not None:
+                options["downloads_path"] = str(self.download_dir.resolve())
             # The backend's own text map holds labels, never values: a value reaches the page
             # only through the prepared, witnessed text command.
-            self.backend = _backend_class()(
-                profile_options=options, headless=self.headless, executable_path=self.chrome, cdp_url=None,
-                start_url=self.task.start_url, user_data_dir=self.profile_dir, text_chars=MAX_TEXT_CHARS,
-                max_elements=MAX_ELEMENTS,
-                text_values={s.reference: s.reference for s in self.task.slots})
+            with self._attachment_lock:
+                if self.closed or self._killed:
+                    raise RuntimeStop("attachment_changed" if self.attachment is not None else "executor_unavailable")
+                self.backend = _backend_class()(
+                    profile_options=options, headless=self.headless, executable_path=self.chrome, cdp_url=self._attachment_ws,
+                    start_url=None if self.attachment is not None else self.task.start_url, user_data_dir=self.profile_dir,
+                    text_chars=MAX_TEXT_CHARS, max_elements=MAX_ELEMENTS,
+                    text_values={s.reference: s.reference for s in self.task.slots})
         return self.backend
 
     def reset(self, goal: str) -> None:
         """First navigation. The caller has already passed it through the dispatch gate."""
+        if self.attachment is not None:
+            raise RuntimeStop("attachment_restart_unsupported")
         backend = self._ensure_backend()
         backend._run(backend._start())
         actual = str(backend._session.browser_profile.user_data_dir)
@@ -343,9 +397,13 @@ class GenericBrowserAdapter:
         backend.reset(goal)
 
     def close(self) -> None:
-        if self.closed:
+        with self._attachment_lock:
+            if self.closed:
+                return
+            self.closed = True
+        if self.attachment is not None:
+            self._detach()
             return
-        self.closed = True
         try:
             if self.backend is not None and self._killed:
                 # After the watchdog the driver's loop may still be stuck in the call that hung, and its close would
@@ -357,6 +415,53 @@ class GenericBrowserAdapter:
             if self._own_profile:
                 shutil.rmtree(self.profile_dir, ignore_errors=True)
 
+    def _detach(self) -> None:
+        """Detach only our connection. Never signal, kill, or delete the owner's browser.
+
+        If the CDP client cannot be shown stopped, keep the lease until this
+        process exits. This quarantines an uncertain detach inside a service.
+        """
+        backend = self.backend
+        if backend is None:
+            self.detach_verified = True
+        else:
+            try:
+                session = getattr(backend, "_session", None)
+                if session is not None:
+                    future = asyncio.run_coroutine_threadsafe(session.stop(), backend._loop)
+                    try:
+                        future.result(timeout=KILLED_CALL_SECONDS if self._killed else ATTACH_DETACH_SECONDS)
+                    except Exception:
+                        future.cancel()
+                        raise
+                    if getattr(session, "_cdp_client_root", None) is not None:
+                        return
+                    backend._session = None
+                self.detach_verified = not self._killed
+            except Exception:
+                self.detach_verified = False
+            finally:
+                backend._loop.call_soon_threadsafe(backend._loop.stop)
+                backend._thread.join(KILLED_CALL_SECONDS)
+                if backend._thread.is_alive():
+                    self.detach_verified = False
+                elif self.detach_verified and not backend._loop.is_closed():
+                    backend._loop.close()
+        if self.detach_verified and self._attachment_lease is not None:
+            self._attachment_lease.release()
+            self._attachment_lease = None
+
+    def _check_attachment(self) -> None:
+        if self.attachment is None:
+            return
+        if self.closed or self._killed or self._attachment_ws is None:
+            raise RuntimeStop("attachment_changed")
+        self.attachment.resolve(self._allowed, expected_ws=self._attachment_ws)
+        session = getattr(self.backend, "_session", None)
+        if session is not None and (session.agent_focus_target_id != self.attachment.target_id or
+                                    str(session.cdp_url) != self._attachment_ws):
+            raise RuntimeStop("attachment_changed")
+
     def kill(self) -> None:
         """Best-effort hard stop used by the watchdog when the driver does not answer.
 
@@ -364,22 +469,35 @@ class GenericBrowserAdapter:
         navigation that never loads waited 30 minutes in M5). The caller also ends the browser's processes;
         here every later call into the driver's loop gets a short bound, so the final look and the close
         cannot each wait the backend's default of 120 s."""
+        # An attachment may still be in discovery while cancellation arrives.
+        # Prevent a later backend start even if there is no backend yet.
+        if self.attachment is not None:
+            with self._attachment_lock:
+                self._killed = True
+                self.detach_verified = False
         backend = self.backend
         if backend is None:
             return
         self._killed = True
         backend.timeout = KILLED_CALL_SECONDS
         session = getattr(backend, "_session", None)
-        if session is None:
+        if session is None or (self.attachment is not None and self.closed):
             return
-        try:   # asked, not awaited: it may wait behind the hung call, and the processes are ended regardless
-            asyncio.run_coroutine_threadsafe(session.kill(), backend._loop)
+        try:   # asked, not awaited: a borrowed session is only disconnected
+            operation = session.stop() if self.attachment is not None else session.kill()
+            asyncio.run_coroutine_threadsafe(operation, backend._loop)
         except Exception:
             pass
 
     # ── observation ──
     async def _capture(self):
         backend = self.backend
+        if self.attachment is not None:
+            # First start is an attachment, not a navigation. Refuse changes
+            # before asking the backend to capture any page content.
+            self._check_attachment()
+            await backend._start()
+            self._check_attachment()
         obs = await backend._observe()
         session = backend._session
         state = await session.get_browser_state_summary(include_screenshot=False, cached=True)
@@ -403,6 +521,10 @@ class GenericBrowserAdapter:
         previous = entries[at - 1].get("url") if at and at - 1 < len(entries) else None
         doc = {"frame_id": frame.get("id"), "loader_id": frame.get("loaderId"), "target_id": cdp.target_id,
                "url": state.url, "previous_url": previous, "frames": frames}
+        if self.attachment is not None:
+            self._check_attachment()
+            if doc["target_id"] != self.attachment.target_id or not self._origin_allowed(str(doc["url"] or "")):
+                raise RuntimeStop("attachment_changed")
         return obs, state, nodes, doc
 
     def _origin_allowed(self, url: str) -> bool:
@@ -583,7 +705,7 @@ class GenericBrowserAdapter:
                     node, sig, frames_of = usable[index]
                     options[key] = self._scrub(label)
                     table[("options", key)] = target("options", key, node, sig, frames_of, option_text=text)
-        if "switch_tab" in granted:
+        if "switch_tab" in granted and self.attachment is None:
             for tab in state.tabs or []:
                 tab_id = str(getattr(tab, "target_id", "") or "")
                 short = tab_id[-4:]
@@ -672,6 +794,7 @@ class GenericBrowserAdapter:
         from reflexmesh.verification.page_verifier import PROBE
 
         async def probe():
+            self._check_attachment()
             cdp = await self.backend._session.get_or_create_cdp_session()
             expression = f"({PROBE})({json.dumps(anchor)}, {json.dumps(field_name)})"
             answer = await cdp.cdp_client.send.Runtime.evaluate(
@@ -690,6 +813,7 @@ class GenericBrowserAdapter:
         """Open the observed document again (a GET of its URL; a form is never resubmitted). The caller has
         passed it through the dispatch gate."""
         backend = self.backend
+        self._check_attachment()
         backend._run(backend._session.navigate_to(str(self.report["url"])))
         backend._run(asyncio.sleep(1.0))
 
@@ -729,7 +853,8 @@ class GenericBrowserAdapter:
             raise RuntimeStop("invalid_action")
         captured = dict(params)
         operation = action
-        if operation not in self.task.permissions or operation not in CAPABILITIES or not CAPABILITIES[operation]:
+        self._check_attachment()
+        if operation not in self.task.permissions or not self.capabilities().get(operation):
             raise RuntimeStop("policy_denied")
         if any(type(v) is not str for v in captured.values()):
             raise RuntimeStop("invalid_action")
@@ -815,6 +940,7 @@ class GenericBrowserAdapter:
     def execute_prepared(self, prepared: PreparedBrowserAction, action_id: int):
         if type(prepared) is not PreparedBrowserAction:
             raise RuntimeStop("adapter_contract_unsupported")
+        self._check_attachment()
         self._pending_effect = {"action_id": action_id, "operation": prepared.operation,
                                 "url": self.report.get("url"), "signature": self.report.get("signature"),
                                 "slot_ref": prepared.slot_ref,

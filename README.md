@@ -30,6 +30,14 @@ generic path, a handoff continues in the same session and the runtime verifies c
 F06, F07 and F11 are covered and the rest are open, so the default mode is not chosen. See the
 [browser guide](docs/guides/V0.6-browser-run.md) and [MCP/Pi guide](docs/guides/V0.6-mcp-pi.md).
 
+**Experimental operator-owned session (2026-12-29):** `browser run` and
+`browser serve` accept `--attach-cdp http://127.0.0.1:PORT --attach-target ID`
+for one already open tab in a dedicated browser. They detach rather than
+close the browser or remove its profile. See the [guide](docs/guides/V0.6-browser-run.md#attach-to-an-existing-browser)
+for consent, private downloads and limitations. Live acceptance is pending;
+external ownership remains unknown, so not `completed`. Local file observation
+is available with `browser inspect-download`; it is not task completion.
+
 ```sh
 python -m venv .venv && .venv/bin/python -m pip install -e .
 .venv/bin/reflexmesh route --input examples/route-task.json

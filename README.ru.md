@@ -30,6 +30,16 @@
 раздела 16 покрыты F06, F07 и F11, остальные открыты, поэтому режим по умолчанию не выбран.
 См. [браузерное руководство](docs/guides/V0.6-browser-run.md) и [руководство MCP/Pi](docs/guides/V0.6-mcp-pi.md).
 
+**Экспериментальный режим переданной сессии (2026-12-29):** `browser run`
+и `browser serve` принимают `--attach-cdp http://127.0.0.1:PORT --attach-target ID`
+для открытой вкладки отдельного браузера. На выходе отключается связь, а не
+браузер или его профиль. [Инструкция](docs/guides/V0.6-browser-run.md#attach-to-an-existing-browser):
+согласие на передачу наблюдений модели, каталог загрузок и ограничения.
+Live-приёмка впереди; внешний ownership остаётся unknown, не `completed`.
+Локальная фиксация выгрузки: `browser inspect-download`; это не подтверждение
+семантики документа и не `completed`. Синтетический live-тест подготовлен,
+пока не выполнен.
+
 ```sh
 python -m venv .venv && .venv/bin/python -m pip install -e .
 .venv/bin/reflexmesh route --input examples/route-task.json

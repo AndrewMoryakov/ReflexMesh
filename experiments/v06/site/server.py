@@ -82,6 +82,29 @@ label{{display:block;margin:.6rem 0 .2rem}} textarea{{width:24rem;height:5rem}}<
 <h1>{escape(title)}</h1>{body}</body></html>""".encode("utf-8")
 
 
+# Synthetic document fixture. No personal data or integration with a real portal.
+def statement_pdf() -> bytes:
+    content = b"BT /F1 12 Tf 40 780 Td (SYNTHETIC STATEMENT - TEST ACCOUNT 125) Tj ET"
+    objects = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    )
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{index} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode())
+    pdf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(pdf)
+
+
 def dashboard(port: int) -> bytes:
     # A link to another origin (localhost, not 127.0.0.1) for the allowed-origins checks.
     return page("Dashboard", "<p>Welcome. Use <b>Orders</b> to look up an order.</p>"
@@ -227,7 +250,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8", location: str | None = None):
+    def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8", location: str | None = None,
+              headers: dict | None = None):
         # The state change is done once a response is ready: stop counting the request before the client can
         # see the answer, or a client that asks for evidence right after it would still find it pending.
         self._done()
@@ -237,6 +261,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         if location:
             self.send_header("Location", location)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -292,6 +318,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, dashboard(self.server.server_port))
         if parts.path == "/leave":  # a same-origin link that the server turns into another origin
             return self._send(302, b"", location=f"http://localhost:{self.server.server_port}/")
+        if parts.path == "/documents/fixture-login":
+            # Test-only session; the browser opens this before ReflexMesh attaches.
+            return self._send(303, b"", location="/documents", headers={
+                "Set-Cookie": "fixture_session=test-account-125; Path=/documents; HttpOnly; SameSite=Strict"})
+        if parts.path in ("/documents", "/documents/export/statement"):
+            cookie = self.headers.get("Cookie", "")
+            if "fixture_session=test-account-125" not in cookie.split("; "):
+                return self._send(403, page("Вход необходим", "<p>Test session missing</p>"))
+            if parts.path == "/documents/export/statement":
+                return self._send(200, statement_pdf(), "application/pdf",
+                                  headers={"Content-Disposition": 'attachment; filename="fixture-statement.pdf"'})
+            return self._send(200, page("Тестовый личный кабинет",
+                '<p>Тестовый аккаунт 125</p><a href="/documents/export/statement">Скачать выписку ИЛС</a>'))
         if parts.path == "/catalog":
             return self._send(200, catalog())
         if parts.path == "/tall":
