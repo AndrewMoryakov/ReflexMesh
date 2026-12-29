@@ -32,28 +32,7 @@ jobs:
         run: |
           $setup = Get-ChildItem dist\ReflexMesh-Setup-*-x64.exe | Select-Object -First 1
           if (-not $setup) { throw 'Setup missing' }
-          $app = Join-Path $env:RUNNER_TEMP 'RM installed preview'
-          $p = Start-Process -FilePath $setup.FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$app`"") -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
-          $py = Join-Path $app 'python\python.exe'
-          & $py -I -m reflexmesh --help
-          if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
-          & $py -I -m reflexmesh.workbench --smoke
-          if ($LASTEXITCODE -ne 0) { throw 'Installed GUI failed' }
-          & $py -I -c "from reflexmesh.workbench.core import _dpapi; assert _dpapi(_dpapi(b'dpapi-test'), True) == b'dpapi-test'"
-          if ($LASTEXITCODE -ne 0) { throw 'DPAPI failed' }
-          $chrome = Get-ChildItem (Join-Path $app 'browsers') -Recurse -Filter chrome.exe | Select-Object -First 1
-          if (-not $chrome) { throw 'Bundled Chromium missing' }
-          $env:REFLEXMESH_CHROME = $chrome.FullName
-          Remove-Item Env:REFLEXMESH_CHROME_NO_SANDBOX -ErrorAction SilentlyContinue
-          $env:ANONYMIZED_TELEMETRY = 'false'
-          $env:BROWSER_USE_CLOUD_SYNC = 'false'
-          & $py -I (Join-Path $app 'acceptance\run_checks.py') --repeat 3
-          if ($LASTEXITCODE -ne 0) { throw 'Installed browser acceptance failed (including skipped tests)' }
-          $uninstall = Join-Path $app 'unins000.exe'
-          $p = Start-Process -FilePath $uninstall -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw 'Uninstall failed' }
-          if (Test-Path $py) { throw 'Installed runtime still exists' }
+          & packaging/windows/verify-installed.ps1 -Installer $setup.FullName
       - uses: actions/upload-artifact@v4
         with:
           name: ReflexMesh-Windows-x64

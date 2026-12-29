@@ -71,6 +71,21 @@ checkout of the preview branch, ordinary python.org-compatible CPython
 py -3.13 packaging/windows/build.py
 ```
 
+Alternatively, the developer (or local coding agent) can build and accept
+the installer with one PowerShell invocation, using winget for missing
+build-host tools if explicitly allowed:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging/windows/build-local.ps1 -InstallBuildTools
+```
+
+The helper builds, installs into a disposable location, runs the same
+installed acceptance as CI, then uninstalls the test instance. It refuses
+to overwrite an existing ReflexMesh installation. If one already exists,
+use a clean Windows test account/machine. `-SkipInstalledAcceptance` is only
+for generating an unaccepted candidate. The end user runs only the resulting
+EXE; developer prerequisites are not installed on the end user's behalf.
+
 The build pulls dependencies on the **build host**, copies the full runtime
 (excluding its original site-packages), installs pinned upstream Git
 commits, verifies dependency consistency and installed VCS metadata, bundles

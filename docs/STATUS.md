@@ -254,3 +254,9 @@ skipped); broad browser tests: 263 run, 130 passed, 128 skipped,
 No Windows installer build, actual Windows GUI, live provider, mounted
 browser or government portal is certified by these source checks.
 [Build/acceptance guide](guides/windows-workbench.md).
+
+Windows workflow run [52597606271](https://github.com/AndrewMoryakov/ReflexMesh/actions/runs/52597606271)
+was blocked before job startup: GitHub run annotation says the account is
+locked due to a billing issue. No setup artifact was created. Local Windows
+build and installed acceptance use the same build/verification scripts;
+these remain pending on a Windows machine.
