@@ -1,0 +1,63 @@
+name: Windows installer preview
+on:
+  push:
+    branches: ['feat/windows-workbench']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Install build compiler
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed' }
+      - name: Build offline setup
+        shell: pwsh
+        run: python packaging/windows/build.py
+      - name: Install and verify actual candidate
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\ReflexMesh-Setup-*-x64.exe | Select-Object -First 1
+          if (-not $setup) { throw 'Setup missing' }
+          $app = Join-Path $env:RUNNER_TEMP 'RM installed preview'
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$app`"") -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
+          $py = Join-Path $app 'python\python.exe'
+          & $py -I -m reflexmesh --help
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
+          & $py -I -m reflexmesh.workbench --smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Installed GUI failed' }
+          & $py -I -c "from reflexmesh.workbench.core import _dpapi; assert _dpapi(_dpapi(b'dpapi-test'), True) == b'dpapi-test'"
+          if ($LASTEXITCODE -ne 0) { throw 'DPAPI failed' }
+          $chrome = Get-ChildItem (Join-Path $app 'browsers') -Recurse -Filter chrome.exe | Select-Object -First 1
+          if (-not $chrome) { throw 'Bundled Chromium missing' }
+          $env:REFLEXMESH_CHROME = $chrome.FullName
+          Remove-Item Env:REFLEXMESH_CHROME_NO_SANDBOX -ErrorAction SilentlyContinue
+          $env:ANONYMIZED_TELEMETRY = 'false'
+          $env:BROWSER_USE_CLOUD_SYNC = 'false'
+          & $py -I (Join-Path $app 'acceptance\run_checks.py') --repeat 3
+          if ($LASTEXITCODE -ne 0) { throw 'Installed browser acceptance failed (including skipped tests)' }
+          $uninstall = Join-Path $app 'unins000.exe'
+          $p = Start-Process -FilePath $uninstall -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw 'Uninstall failed' }
+          if (Test-Path $py) { throw 'Installed runtime still exists' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReflexMesh-Windows-x64
+          path: |
+            dist/ReflexMesh-Setup-*-x64.exe
+            dist/ReflexMesh-Setup-*-x64.exe.sha256
+          if-no-files-found: error
