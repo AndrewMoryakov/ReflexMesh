@@ -199,7 +199,8 @@ class BrowserCore:
 
     def __init__(self, *, chrome: str | None, provider_factory, action_provider: str, out_dir: Path | None = None,
                  sandbox: bool = True, headless: bool = True, checks: dict | None = None,
-                 lease_seconds: float = LEASE_SECONDS, final_probe=None, format_retries: int = 0):
+                 lease_seconds: float = LEASE_SECONDS, final_probe=None, format_retries: int = 0, attachment=None):
+        self.attachment = attachment
         self.chrome, self.provider_factory, self.action_provider = chrome, provider_factory, action_provider
         self.format_retries = format_retries
         self.final_probe = final_probe
@@ -217,7 +218,7 @@ class BrowserCore:
         out = chain.out_dir / f"attempt-{seq}" if chain.out_dir else None
         run = BrowserRun(task, chrome=self.chrome, provider_factory=self.provider_factory, action_provider=provider,
                          out_dir=out, sandbox=self.sandbox, headless=self.headless, checks=self.checks, chain=chain,
-                         format_retries=self.format_retries)
+                         format_retries=self.format_retries, attachment=self.attachment)
         run.final_probe = self.final_probe
         chain.runs.append(run)
         return run
@@ -267,6 +268,11 @@ class BrowserCore:
         restart = continuation.get("restart", False)
         if type(restart) is not bool or (restart and operation != "start"):
             return _error("invalid_continuation")
+        if self.attachment is not None:
+            if restart:
+                return _error("attachment_restart_unsupported")
+            if mode == "llm" and not self.attachment.allow_model_observations:
+                return _error("attached_model_observations_not_authorized")
         assisting = chain.assist
         if operation in ("step", "return_to_jev", "stop") and assisting is None:
             return _error("not_assisting")

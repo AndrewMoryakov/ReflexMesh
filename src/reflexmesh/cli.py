@@ -108,6 +108,11 @@ def main(argv: list[str] | None = None) -> int:
     bserve.add_argument("--headed", action="store_true", help="show the browser windows (default: headless)")
     bserve.add_argument("--lease-seconds", type=float, default=60.0,
                         help="how long a handed-over session waits for resume (capped by the task deadline)")
+    for parser in (brun, bserve):
+        parser.add_argument("--attach-cdp", metavar="URL", help="borrow an existing dedicated, single-tab browser at http://127.0.0.1:PORT")
+        parser.add_argument("--attach-target", metavar="ID", help="full page target ID from /json/list; required with --attach-cdp")
+        parser.add_argument("--allow-attached-model", action="store_true",
+                            help="explicitly permit sending authenticated page observations to the selected decision provider")
     for name, text in (("submit", "send a browser-task/0.1 to a running service"),
                        ("resume", "send a continuation (token, parent_attempt_id, operation, mode, ...)"),
                        ("cancel", "cancel a chain"), ("status", "list the service's chains"),

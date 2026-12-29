@@ -75,6 +75,24 @@ HTTP-пути; выбранный маршрут никогда не означ�
 `src/reflexmesh/api`, `runtime/handoff.py` и Pi-пакету. Наличие stdout trace
 в V0.2 не равно полноценному audit trail задач; upstream хранит собственные receipts.
 
+## Экспериментальный режим переданной сессии (2026-12-29)
+
+Дополнение M3 на базе `623c0e3`: CLI browser run/serve и BrowserCore принимают
+операторскую конфигурацию локального CDP и полного page target ID; в первой
+попытке не навигируют на start_url, не закрывают/удаляют внешний браузер,
+используют per-user lease, перепроверку target/origin, отдельный сохраняемый
+каталог загрузок и отказ от неявной передачи приватных наблюдений модели.
+Переключение вкладок и restart не поддержаны. BrowserUse storage state не
+сохраняется; внешний ownership unknown, completed недостижим.
+[Инструкция](guides/V0.6-browser-run.md#attach-to-an-existing-browser).
+Локально: `PYTHONPATH=src:tests python -m unittest test_v06_browser_attachment
+ test_v06_browser_control test_v06_browser_contract test_v06_browser_portability
+ test_v06_browser_real -q` — 113 проверок, 67 успешных, 46 пропущено
+(закреплённые браузерные зависимости/доступ к реальному браузеру отсутствуют).
+Детерминированные проверки не являются live-прогоном: полноценное подключение
+к реальному Chromium с pinned stack, скачивание и авторизованные сайты ещё
+не доказаны. Исторические F-проверки относятся только к своим условиям.
+
 ## Текущая работа и прежние открытые gates
 
 Следующая разработка — функциональная приёмка M5 по [ROADMAP](ROADMAP.md): решение о режиме по умолчанию по разделу 17 (F-проверки F01–F12

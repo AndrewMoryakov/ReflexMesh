@@ -138,6 +138,73 @@ class GenericPath(BrowserCase):
         self.assertTrue(all(a["ui_effect"]["field_shows_slot_value"] for a in typed))
         self.assertTrue(all(a["effect"] == "unknown" for a in result["actions"] if a["operation"] != "navigate"))
 
+    def test_attach_to_running_chromium_keeps_tab_and_profile(self):
+        """Opt-in real-browser evidence: the operator starts Chrome before ReflexMesh.
+        A deliberately different start_url must not replace the existing page.
+        """
+        import http.client
+        from reflexmesh.runtime.browser_attachment import BrowserAttachment
+
+        profile = Path(self.out.name) / "operator-profile"
+        profile.mkdir()
+        sentinel = profile / "operator-sentinel"
+        sentinel.write_text("keep me", encoding="utf-8")
+        command = [CHROME, "--headless=new", f"--user-data-dir={profile}",
+                   "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
+                   "--no-first-run", "--no-default-browser-check", self.origin + "/orders"]
+        if not SANDBOX:
+            command.append("--no-sandbox")
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def stop_operator():
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+        self.addCleanup(stop_operator)
+        active = profile / "DevToolsActivePort"
+        until = time.monotonic() + 20
+        port, targets = None, []
+        while time.monotonic() < until:
+            if active.exists():
+                try:
+                    port = int(active.read_text(encoding="ascii").splitlines()[0])
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                    try:
+                        conn.request("GET", "/json/list")
+                        targets = [t for t in json.loads(conn.getresponse().read()) if t.get("type") == "page"]
+                    finally:
+                        conn.close()
+                    if len(targets) == 1 and targets[0]["url"] == self.origin + "/orders":
+                        break
+                except (OSError, ValueError, IndexError):
+                    pass
+            time.sleep(.1)
+        self.assertEqual(len(targets), 1, targets)
+        self.assertEqual(targets[0]["url"], self.origin + "/orders")
+        attachment = BrowserAttachment(f"http://127.0.0.1:{port}", targets[0]["id"])
+        provider = label_script(HAPPY_PATH)
+        task = self.task(start="/must-not-navigate")
+        run = BrowserRun(task, chrome=None, provider_factory=lambda: (provider, "script:label", None),
+                         action_provider="script", out_dir=Path(self.out.name) / "attached",
+                         attachment=attachment)
+        result = run.run()
+        self.assertEqual(SITE.NOTES, {"125": ["Перезвонить завтра"]}, result)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertFalse(any(action["bootstrap"] for action in result["actions"]))
+        self.assertEqual(result["attempt_status"], "incomplete")
+        self.assertEqual(result["cleanup"]["status"], "detached")
+        self.assertFalse(result["cleanup"]["profile_removed"])
+        self.assertTrue(Path(result["cleanup"]["download_dir"]).is_dir())
+        self.assertIsNone(process.poll())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep me")
+        self.assertEqual(next(r for r in result["verification"] if r["id"] == "runtime.ownership")["status"], "unknown")
+        self.assertIsNotNone(attachment.resolve({self.origin}))
+
     def anchored(self, **changes):
         """The demo task with the anchor V0.6 section 11 describes: a slot holding the order's own title."""
         data = task_dict(start_url=self.origin + "/orders", allowed_origins=[self.origin], **changes)

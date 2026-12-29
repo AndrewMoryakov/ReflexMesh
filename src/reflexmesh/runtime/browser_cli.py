@@ -84,25 +84,46 @@ def provider_setup(args) -> tuple:
     return provider_factory, checks
 
 
+def attachment_setup(args):
+    from reflexmesh.runtime.browser_attachment import BrowserAttachment
+
+    endpoint = getattr(args, "attach_cdp", None)
+    target = getattr(args, "attach_target", None)
+    allow_model = getattr(args, "allow_attached_model", False)
+    if endpoint is None and target is None and not allow_model:
+        return None
+    if endpoint is None or target is None:
+        raise ValidationError("--attach-cdp and --attach-target must be used together")
+    if args.chrome or args.no_sandbox or getattr(args, "headed", False):
+        raise ValidationError("attach mode cannot use browser launch flags")
+    if args.action_provider != "script" and not allow_model:
+        raise ValidationError("attach with a model requires --allow-attached-model")
+    return BrowserAttachment(endpoint, target, allow_model)
+
+
 def run_browser(args) -> int:
     try:
         task = BrowserTask.from_json(_read(args.input))
+        attachment = attachment_setup(args)
         provider_factory, checks = provider_setup(args)
     except (OSError, UnicodeError, ValueError, RecursionError):
         return _error("invalid_input")
     output = Path(args.output_dir)
     try:
-        output.mkdir(parents=True, exist_ok=True)
+        output.mkdir(parents=True, exist_ok=True, mode=0o700 if attachment is not None else 0o777)
         if any(output.iterdir()):
             return _error("output_unavailable")
+        if attachment is not None and os.name != "nt":
+            os.chmod(output, 0o700)
     except OSError:
         return _error("output_unavailable")
 
-    chrome = args.chrome or os.environ.get("REFLEXMESH_CHROME")
+    chrome = None if attachment is not None else (args.chrome or os.environ.get("REFLEXMESH_CHROME"))
     sandbox = not (args.no_sandbox or os.environ.get("REFLEXMESH_CHROME_NO_SANDBOX") == "1")
     headless = not getattr(args, "headed", False)
     run = BrowserRun(task, chrome=chrome, provider_factory=provider_factory, action_provider=args.action_provider,
-                     out_dir=output, sandbox=sandbox, headless=headless, attempt_id=args.attempt_id, checks=checks)
+                     out_dir=output, sandbox=sandbox, headless=headless, attempt_id=args.attempt_id, checks=checks,
+                     attachment=attachment)
     signal.signal(signal.SIGINT, lambda *_: run.cancel())
     signal.signal(signal.SIGTERM, lambda *_: run.cancel())
     try:
@@ -114,15 +135,16 @@ def run_browser(args) -> int:
 
 
 def serve_browser(args) -> int:
-    """`reflexmesh browser serve`: runs until `shutdown`, SIGTERM or SIGINT; every open session is closed on exit."""
+    """`reflexmesh browser serve`: runs until `shutdown`, SIGTERM or SIGINT; owned browsers close, borrowed connections detach."""
     from reflexmesh.runtime.browser_core import BrowserCore
     from reflexmesh.runtime.browser_service import SessionService
 
     try:
+        attachment = attachment_setup(args)
         provider_factory, checks = provider_setup(args)
     except (OSError, UnicodeError, ValueError, RecursionError):
         return _error("invalid_input")
-    chrome = args.chrome or os.environ.get("REFLEXMESH_CHROME")
+    chrome = None if attachment is not None else (args.chrome or os.environ.get("REFLEXMESH_CHROME"))
     sandbox = not (args.no_sandbox or os.environ.get("REFLEXMESH_CHROME_NO_SANDBOX") == "1")
     state = Path(args.state_dir)
     try:
@@ -132,7 +154,7 @@ def serve_browser(args) -> int:
         return _error("output_unavailable")
     core = BrowserCore(chrome=chrome, provider_factory=provider_factory, action_provider=args.action_provider,
                        out_dir=state, sandbox=sandbox, headless=not getattr(args, "headed", False),
-                       checks=checks, lease_seconds=args.lease_seconds)
+                       checks=checks, lease_seconds=args.lease_seconds, attachment=attachment)
     service = SessionService(core, args.socket)
     try:
         service.start()
