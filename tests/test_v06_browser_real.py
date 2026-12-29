@@ -138,10 +138,8 @@ class GenericPath(BrowserCase):
         self.assertTrue(all(a["ui_effect"]["field_shows_slot_value"] for a in typed))
         self.assertTrue(all(a["effect"] == "unknown" for a in result["actions"] if a["operation"] != "navigate"))
 
-    def test_attach_to_running_chromium_keeps_tab_and_profile(self):
-        """Opt-in real-browser evidence: the operator starts Chrome before ReflexMesh.
-        A deliberately different start_url must not replace the existing page.
-        """
+    def _operator_browser(self, initial, final):
+        """Start a dedicated browser and wait until its pre-existing tab is ready."""
         import http.client
         from reflexmesh.runtime.browser_attachment import BrowserAttachment
 
@@ -151,7 +149,7 @@ class GenericPath(BrowserCase):
         sentinel.write_text("keep me", encoding="utf-8")
         command = [CHROME, "--headless=new", f"--user-data-dir={profile}",
                    "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-                   "--no-first-run", "--no-default-browser-check", self.origin + "/orders"]
+                   "--no-first-run", "--no-default-browser-check", self.origin + initial]
         if not SANDBOX:
             command.append("--no-sandbox")
         process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -179,14 +177,21 @@ class GenericPath(BrowserCase):
                         targets = [t for t in json.loads(conn.getresponse().read()) if t.get("type") == "page"]
                     finally:
                         conn.close()
-                    if len(targets) == 1 and targets[0]["url"] == self.origin + "/orders":
+                    if len(targets) == 1 and targets[0]["url"] == self.origin + final:
                         break
                 except (OSError, ValueError, IndexError):
                     pass
             time.sleep(.1)
         self.assertEqual(len(targets), 1, targets)
-        self.assertEqual(targets[0]["url"], self.origin + "/orders")
+        self.assertEqual(targets[0]["url"], self.origin + final)
         attachment = BrowserAttachment(f"http://127.0.0.1:{port}", targets[0]["id"])
+        return process, sentinel, attachment
+
+    def test_attach_to_running_chromium_keeps_tab_and_profile(self):
+        """Opt-in real-browser evidence: the operator starts Chrome before ReflexMesh.
+        A deliberately different start_url must not replace the existing page.
+        """
+        process, sentinel, attachment = self._operator_browser("/orders", "/orders")
         provider = label_script(HAPPY_PATH)
         task = self.task(start="/must-not-navigate")
         run = BrowserRun(task, chrome=None, provider_factory=lambda: (provider, "script:label", None),
@@ -204,6 +209,39 @@ class GenericPath(BrowserCase):
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep me")
         self.assertEqual(next(r for r in result["verification"] if r["id"] == "runtime.ownership")["status"], "unknown")
         self.assertIsNotNone(attachment.resolve({self.origin}))
+
+    def test_attach_to_authenticated_fixture_and_download_statement(self):
+        """V0.6 M3/M4: an existing test session exports one independently checked PDF."""
+        import hashlib
+        from reflexmesh.runtime.browser_download import inspect_download
+
+        process, sentinel, attachment = self._operator_browser("/documents/fixture-login", "/documents")
+        # The operator already authenticated. The runtime may not restart or navigate;
+        # only the document link, as a finite option, is needed.
+        task = self.task(start="/must-not-navigate", goal="Download the synthetic statement for account 125.",
+                         permissions=["click", "wait"], text_slots=[
+                             {"id": "anchor", "version": 1, "value": "Тестовый личный кабинет", "sensitivity": "normal"}
+                         ], criteria=[{"id": "document", "predicate": "scoped_extract", "args": {
+                             "anchor_slot_ref": "anchor@1", "field_name": "Документ", "output_key": "document"}}])
+        provider = label_script([{"action": "click", "element": "Скачать выписку ИЛС"}, {"action": "finish"}])
+        out = Path(self.out.name) / "export"
+        run = BrowserRun(task, chrome=None, provider_factory=lambda: (provider, "script:label", None),
+                         action_provider="script", out_dir=out, attachment=attachment)
+        result = run.run()
+        self.assertEqual(result["cleanup"]["status"], "detached", result)
+        self.assertNotEqual(result["attempt_status"], "completed")
+        self.assertIsNone(process.poll())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep me")
+        self.assertIsNotNone(attachment.resolve({self.origin}))
+        self.assertFalse(any(a["bootstrap"] for a in result["actions"]))
+        self.assertEqual([r["path"] for r in SITE.REQUESTS].count("/documents/fixture-login"), 1)
+        self.assertEqual([r["path"] for r in SITE.REQUESTS].count("/documents/export/statement"), 1)
+        self.assertNotIn("/must-not-navigate", [r["path"] for r in SITE.REQUESTS])
+        evidence = inspect_download(out, "fixture-statement.pdf", sha256=hashlib.sha256(SITE.statement_pdf()).hexdigest())
+        self.assertEqual(evidence["expected_sha256_match"], "pass", evidence)
+        self.assertEqual(evidence["pdf_markers"], "present")
+        self.assertEqual(evidence["document_identity"], "unknown")  # fixture oracle, not runtime, knows the document
+        self.assertEqual(next(r for r in result["verification"] if r["id"] == "runtime.ownership")["status"], "unknown")
 
     def anchored(self, **changes):
         """The demo task with the anchor V0.6 section 11 describes: a slot holding the order's own title."""

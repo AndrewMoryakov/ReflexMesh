@@ -42,7 +42,8 @@ class LabelScriptProvider:
 
     model = "script/label"
 
-    def __init__(self, steps: list[dict]):
+    def __init__(self, steps: list[dict], *, require_explicit_parameters: bool = False):
+        self.require_explicit_parameters = require_explicit_parameters
         self.steps = [dict(step) for step in steps]
         self.calls = 0
 
@@ -52,7 +53,7 @@ class LabelScriptProvider:
         step = self.steps[self.calls] if self.calls < len(self.steps) else {"action": "finish"}
         self.calls += 1
         try:
-            answers = answers_for_step(step, questions)
+            answers = answers_for_step(step, questions, require_explicit_parameters=self.require_explicit_parameters)
         except ScriptMismatch as exc:
             raise ProviderError(f"script: {exc} at step {self.calls}") from None
         return Decision(answers=answers, usage={"input_tokens": 0, "output_tokens": 0}, model=self.model,
@@ -67,7 +68,7 @@ def _choice(criteria: dict, pick: str) -> dict:
             "probabilities": {name: (0.99 if name == pick else 0.0) for name in criteria}}
 
 
-def answers_for_step(step: dict, questions: dict) -> dict:
+def answers_for_step(step: dict, questions: dict, *, require_explicit_parameters: bool = False) -> dict:
     """Decision answers (wire shape) for one scripted step against the options a step offers.
 
     Raises ScriptMismatch when the action is not offered or a pattern matches no option, or
@@ -90,6 +91,10 @@ def answers_for_step(step: dict, questions: dict) -> dict:
             continue
         criteria = question.get("criteria") or {}
         parameter = key.split("__", 1)[1] if "__" in key else key
+        if require_explicit_parameters and key.startswith(f"{action}__") and parameter not in step:
+            # A borrowed session must never guess the first target when an
+            # operator's script omits a selected operation's parameter.
+            raise ScriptMismatch(f"missing explicit parameter {parameter!r}")
         if key.startswith(f"{action}__") and parameter in step:
             pattern = re.compile(str(step[parameter]), re.IGNORECASE)
             matches = [ref for ref, description in criteria.items() if pattern.search(str(description))]

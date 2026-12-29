@@ -36,6 +36,9 @@
 браузер или его профиль. [Инструкция](docs/guides/V0.6-browser-run.md#attach-to-an-existing-browser):
 согласие на передачу наблюдений модели, каталог загрузок и ограничения.
 Live-приёмка впереди; внешний ownership остаётся unknown, не `completed`.
+Локальная фиксация выгрузки: `browser inspect-download`; это не подтверждение
+семантики документа и не `completed`. Синтетический live-тест подготовлен,
+пока не выполнен.
 
 ```sh
 python -m venv .venv && .venv/bin/python -m pip install -e .

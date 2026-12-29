@@ -65,7 +65,7 @@ def provider_setup(args) -> tuple:
 
             steps = scripts[min(attempts[0], len(scripts) - 1)]
             attempts[0] += 1
-            return LabelScriptProvider(steps), "script:label", None
+            return LabelScriptProvider(steps, require_explicit_parameters=bool(getattr(args, "attach_cdp", None))), "script:label", None
         if args.action_provider == "laya":
             from reflexmesh.adapters.system_one.laya_provider import laya_provider
 

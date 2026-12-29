@@ -35,7 +35,8 @@ F06, F07 and F11 are covered and the rest are open, so the default mode is not c
 for one already open tab in a dedicated browser. They detach rather than
 close the browser or remove its profile. See the [guide](docs/guides/V0.6-browser-run.md#attach-to-an-existing-browser)
 for consent, private downloads and limitations. Live acceptance is pending;
-external ownership remains unknown, so not `completed`.
+external ownership remains unknown, so not `completed`. Local file observation
+is available with `browser inspect-download`; it is not task completion.
 
 ```sh
 python -m venv .venv && .venv/bin/python -m pip install -e .

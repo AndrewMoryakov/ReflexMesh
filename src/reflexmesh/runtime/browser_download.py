@@ -1,0 +1,201 @@
+"""Local, post-attempt evidence for a single file in an attached browser's download directory.
+
+This never controls the browser, resumes a task, reads the document into an
+agent prompt, or changes the attempt/verification result. A stable file and its
+digest are evidence of local bytes, not of the correct account, server effect,
+authenticity, or successful task completion.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+import time
+from pathlib import Path, PureWindowsPath
+
+MAX_RESULT_BYTES = 16 * 1024 * 1024
+MAX_FILE_BYTES = 128 * 1024 * 1024
+PENDING_SUFFIXES = (".crdownload", ".part", ".tmp", ".download")
+
+
+class DownloadEvidenceError(ValueError):
+    """A small, non-sensitive reason code rather than a path or file content."""
+
+
+def _regular(path: Path, *, directory: bool = False):
+    info = path.lstat()
+    # Reject symlinks, special files and Windows junctions/reparse points.
+    if (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+        raise DownloadEvidenceError("unsafe_path")
+    return info
+
+
+def _identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _open_regular(path: Path):
+    before = _regular(path)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        inside = os.fstat(fd)
+        if not stat.S_ISREG(inside.st_mode) or _identity(before) != _identity(inside):
+            raise DownloadEvidenceError("file_changed")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _filename(name: str) -> str:
+    # One literal portable leaf name. Also reject Windows alternate streams,
+    # drive-qualified names, reserved devices, trailing dots/spaces, and partials.
+    if (type(name) is not str or not name or len(name) > 240
+            or any(ord(c) < 32 or c in '/\\:*?"<>|' for c in name)
+            or name in (".", "..") or name.endswith((".", " "))
+            or PureWindowsPath(name).is_reserved() or name.lower().endswith(PENDING_SUFFIXES)):
+        raise DownloadEvidenceError("invalid_filename")
+    return name
+
+
+def _run_download_dir(run_dir: Path):
+    _regular(run_dir, directory=True)
+    root = run_dir.resolve(strict=True)
+    path = root / "result.json"
+    with _open_regular(path) as stream:
+        raw = stream.read(MAX_RESULT_BYTES + 1)
+    if len(raw) > MAX_RESULT_BYTES:
+        raise DownloadEvidenceError("result_too_large")
+    try:
+        result = json.loads(raw)
+        cleanup = result["cleanup"]
+        recorded = cleanup["download_dir"]
+        attempt = result["attempt_id"]
+        if (result["schema_version"] != "browser-result/0.1" or
+                result["components"]["session_mode"] != "attached" or
+                type(attempt) is not str or not re.fullmatch(r"[a-fA-F0-9]{32}", attempt) or
+                type(recorded) is not str):
+            raise DownloadEvidenceError("not_attached_result")
+        if cleanup.get("browser_owned") is not False or cleanup.get("status") != "detached":
+            raise DownloadEvidenceError("not_detached")
+        folder = Path(recorded)
+        # Only the private direct child created by this one-shot run; never read
+        # a path from another attempt, a service lease, or an arbitrary result.
+        if (not folder.is_absolute() or folder.parent != root or
+                not folder.name.startswith("downloads-") or folder.name == "downloads-"):
+            raise DownloadEvidenceError("download_dir_outside_run")
+        _regular(folder, directory=True)
+        if folder.resolve(strict=True) != folder:
+            raise DownloadEvidenceError("unsafe_path")
+        return folder, result
+    except (KeyError, TypeError, json.JSONDecodeError, UnicodeError, RecursionError):
+        raise DownloadEvidenceError("invalid_result") from None
+
+
+def _pending(folder: Path) -> bool:
+    # A dedicated, single-tab, single-export run: refuse evidence while any
+    # browser temporary download is present (even for another suggested name).
+    # A completed-looking file alone does not settle an in-progress download.
+    return any(p.name.lower().endswith(PENDING_SUFFIXES) for p in folder.iterdir())
+
+
+def _digest(path: Path, expected_identity, deadline: float):
+    sha = hashlib.sha256()
+    total = 0
+    prefix = b""
+    tail = b""
+    with _open_regular(path) as stream:
+        if _identity(os.fstat(stream.fileno())) != expected_identity:
+            raise DownloadEvidenceError("file_changed")
+        while True:
+            if time.monotonic() >= deadline:
+                raise DownloadEvidenceError("observation_timeout")
+            chunk = stream.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise DownloadEvidenceError("file_too_large")
+            if not prefix:
+                prefix = chunk[:8]
+            tail = (tail + chunk)[-1024:]
+            sha.update(chunk)
+        if _identity(os.fstat(stream.fileno())) != expected_identity:
+            raise DownloadEvidenceError("file_changed")
+    if _identity(_regular(path)) != expected_identity or total != expected_identity[2]:
+        raise DownloadEvidenceError("file_changed")
+    return total, sha.hexdigest(), prefix.startswith(b"%PDF-") and tail.rstrip().endswith(b"%%EOF")
+
+
+def inspect_download(run_dir: Path, filename: str, *, sha256: str | None = None,
+                     wait_seconds: float = 10.0) -> dict:
+    """Inspect one explicitly named file; only a supplied trusted digest is a byte-level content match.
+
+    This is a bounded local observation after a verified detach, not proof that
+    the browser's download event completed. Do not modify or relocate run files
+    concurrently. No account/document semantics, PDF signature verification or
+    exclusivity guarantee is inferred from a matching name or digest.
+    """
+    filename = _filename(filename)
+    if sha256 is not None and (type(sha256) is not str or not re.fullmatch(r"[a-fA-F0-9]{64}", sha256)):
+        raise DownloadEvidenceError("invalid_sha256")
+    if (type(wait_seconds) not in (float, int) or not math.isfinite(wait_seconds)
+            or not 0.2 <= wait_seconds <= 30):
+        raise DownloadEvidenceError("invalid_wait_seconds")
+    try:
+        folder, result = _run_download_dir(Path(run_dir))
+        target = folder / filename
+        deadline = time.monotonic() + wait_seconds
+        previous = None
+        while time.monotonic() < deadline:
+            try:
+                info = _regular(target)
+                if info.st_size > MAX_FILE_BYTES:
+                    raise DownloadEvidenceError("file_too_large")
+                identity = _identity(info)
+                if info.st_size and not _pending(folder):
+                    if identity == previous:
+                        try:
+                            size, actual_sha, pdf_markers = _digest(target, identity, deadline)
+                            if not _pending(folder):
+                                match = "unknown" if sha256 is None else (
+                                    "pass" if actual_sha == sha256.lower() else "fail")
+                                return {"schema_version": "browser-download-observation/0.1",
+                                        "attempt_id": result["attempt_id"],
+                                        "attempt_status": result.get("attempt_status"),
+                                        "file_status": "observed_stable", "file": filename,
+                                        "size_bytes": size, "sha256": actual_sha,
+                                        "pdf_markers": ("present" if pdf_markers else "missing")
+                                        if filename.lower().endswith(".pdf") else None,
+                                        "expected_sha256_match": match,
+                                        "document_identity": "unknown", "server_effect": "unknown"}
+                        except (FileNotFoundError, DownloadEvidenceError) as exc:
+                            if isinstance(exc, DownloadEvidenceError) and str(exc) != "file_changed":
+                                raise
+                    previous = identity
+                else:
+                    previous = None
+            except FileNotFoundError:
+                previous = None
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+        raise DownloadEvidenceError("download_not_stable")
+    except OSError:
+        raise DownloadEvidenceError("download_unavailable") from None
+
+
+def run_inspect_download(args) -> int:
+    try:
+        evidence = inspect_download(Path(args.run_dir), args.file, sha256=args.sha256,
+                                    wait_seconds=args.wait_seconds)
+    except DownloadEvidenceError as exc:
+        print(json.dumps({"error": {"code": str(exc)}}))
+        return 2
+    print(json.dumps(evidence, ensure_ascii=False))
+    # A PDF missing even its envelope markers or a digest mismatch is not a
+    # useful artifact. Exit 0 otherwise means local observation only.
+    return 3 if evidence["expected_sha256_match"] == "fail" or evidence["pdf_markers"] == "missing" else 0

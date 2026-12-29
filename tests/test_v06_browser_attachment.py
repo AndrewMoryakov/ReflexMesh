@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from reflexmesh.adapters.system_one.browser_adapter import GenericBrowserAdapter
 from reflexmesh.contracts.browser import BrowserTask
 from reflexmesh.runtime.browser_attachment import AttachmentLease, BrowserAttachment
-from reflexmesh.runtime.browser_cli import attachment_setup
+from reflexmesh.runtime.browser_cli import attachment_setup, provider_setup
 from reflexmesh.runtime.browser_core import BrowserCore
 from reflexmesh.runtime.browser_run import BrowserRun
 from reflexmesh.runtime.runner import RuntimeStop
@@ -240,6 +240,36 @@ class EntryPoints(unittest.TestCase):
                 attachment_setup(SimpleNamespace(**{**flags, **update}))
         self.assertTrue(attachment_setup(SimpleNamespace(**{**flags, "action_provider": "jev",
                                                             "allow_attached_model": True})).allow_model_observations)
+
+    def test_public_cli_dispatches_run_and_serve_not_last_parser(self):
+        from reflexmesh.cli import main
+
+        common = ["--action-provider", "script", "--script", "steps.json",
+                  "--attach-cdp", spec().endpoint, "--attach-target", TARGET]
+        for args, handler in (
+            (["browser", "run", "--input", "task.json", "--output-dir", "run"] + common, "run_browser"),
+            (["browser", "serve", "--socket", "svc", "--state-dir", "state"] + common, "serve_browser"),
+        ):
+            with self.subTest(handler=handler), patch("reflexmesh.runtime.browser_cli." + handler, return_value=19) as call:
+                self.assertEqual(main(args), 19)
+                self.assertEqual(attachment_setup(call.call_args.args[0]), spec())
+
+    def test_attached_script_does_not_guess_a_missing_click_target(self):
+        from reflexmesh.adapters.system_one.decision_providers import answers_for_step, ScriptMismatch
+        questions = {
+            "next_action": {"type": "choice", "criteria": {"click": "click one element"}},
+            "click__element": {"type": "choice", "criteria": {"42": "Delete information", "51": "Download"}},
+        }
+        for names in ({"42": "Delete information", "51": "Download"}, {"42": "Delete information"}):
+            questions["click__element"]["criteria"] = names
+            with self.assertRaisesRegex(ScriptMismatch, "missing explicit parameter"):
+                answers_for_step({"action": "click"}, questions, require_explicit_parameters=True)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "steps.json"
+            path.write_text('[{"action":"click"}]', encoding="utf-8")
+            args = SimpleNamespace(action_provider="script", model=None, script=str(path), attach_cdp=spec().endpoint)
+            factory, _ = provider_setup(args)
+            self.assertTrue(factory()[0].require_explicit_parameters)
 
     def test_service_reuses_operator_config_not_task_input(self):
         core = BrowserCore(chrome=None, provider_factory=Mock(), action_provider="script", attachment=spec())
