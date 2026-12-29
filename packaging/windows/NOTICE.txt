@@ -1,0 +1,11 @@
+ReflexMesh Workbench Windows preview
+
+This installer includes CPython (see python/LICENSE.txt), SystemOneHarness
+(Apache-2.0), Browser Use (MIT), and their resolved Python dependencies.
+Upstream license files are retained in each installed distribution's .dist-info
+directory. Bundled Chromium, when present, includes its upstream notices.
+
+manifest.json records the exact source revision and resolved package versions.
+The preview does not certify third-party websites or attached-session ownership.
+The optional cloud model receives page observations only when selected by the
+operator. Application data stays outside the install directory.

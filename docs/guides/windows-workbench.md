@@ -1,0 +1,103 @@
+# ReflexMesh Workbench — Windows preview
+
+**Experimental M3 product entry point.** One installer for Windows x64. No
+Python, Git, pip, WSL, administrator privileges or dependency downloads at
+install time. The default complete bundle includes a private CPython 3.13
+runtime with Tk, ReflexMesh, pinned SystemOneHarness and Browser Use, resolved
+Python dependencies, Playwright and a fallback Chromium. No decision-model
+weights or API keys are bundled. Cloud decision inference still needs network
+access; experimental Laya requires its already running local server.
+
+## Operator path (after a verified installer is available)
+
+1. Download the Windows build artifact and compare its SHA-256 with the
+   accompanying digest. Run `ReflexMesh-Setup-<commit>-x64.exe`. The preview
+   is unsigned; verify its source rather than blindly dismissing Windows
+   security warnings. Launch ReflexMesh from the Start menu.
+2. In **Настройка**, choose Jev (suggested initial choice, not a new V0.6
+   acceptance decision) and enter your OpenRouter key. **Проверить ключ**
+   checks the key endpoint, not the model. **Проверить модель на демо**
+   uses the existing verified demo task on a local fixture; cloud requests
+   may be charged. Optional Chat asks for a model ID; Laya is experimental
+   and accepts only a local loopback endpoint. Save settings. If requested,
+   the key is encrypted with current-user Windows DPAPI; otherwise it is
+   held in memory only. Browser Use telemetry and cloud sync are disabled
+   in workbench children. No automatic inference, login or browser startup
+   is performed by the installer.
+3. **Проверить установку** runs the existing verified demo, installed session service smoke and the two
+   real-browser attachment tests three times. Any skipped or failed test
+   fails the gate. A pass is bound to the build manifest and selected browser
+   executable identity; changing either requires a new pass. The bundled
+   Chromium is a fallback; prefer a current installed Chrome/Edge.
+4. In **Браузер и сервис**, launch a fresh headed service, or use
+   **Открытая сессия** after the local gate: open a dedicated browser, log
+   in manually, leave one intended HTTP(S) tab, check it, explicitly consent
+   to model observations, then attach. The workbench rechecks target and
+   origin. No copying cookies or reusing an arbitrary normal browser.
+   Do not interact with the tab while the service controls it.
+5. Copy local agent commands. The agent runs as the same Windows account
+   and submits existing `browser-task/0.1` JSON through the authenticated
+   local named pipe. Alternatively, load an agent-prepared JSON task in
+   **Задания**, inspect its scope/limits, confirm, run, cancel or continue
+   a handoff with the remaining budget. The UI is not a natural-language
+   planner, and does not invent verification criteria. The local agent can
+   also use the existing LLM assistance protocol; it is not an embedded
+   chat agent. See [browser guide](V0.6-browser-run.md#continuing-after-a-handoff).
+6. Inspect results in the local data folder. Attached sessions never claim
+   `completed` merely because a file was downloaded. Check document identity,
+   contents and signature separately. Do not retry an uncertain operation.
+
+Cloud providers can receive private visible text or already-filled fields
+from a page. Authorization is explicit per attached service start; this
+is not automatic PII redaction. Successful fixture checks are necessary,
+not sufficient for a real government-portal pilot. Runtime ownership,
+foreign-origin prevention and lost-response repeats remain open. No
+new privileges, constraints or verifier semantics are added by the UI.
+
+Data: `%LOCALAPPDATA%\ReflexMesh\data`. Session address files are protected
+by the existing service (same-user ACL; do not share them). Settings,
+operator browser profile, traces and documents remain after uninstall;
+they may be private. Stop the service and close the operator browser
+before updating/uninstalling the preview. No automatic upgrade or migration
+is promised. Do not mix the files of different preview builds in one folder.
+
+## Building on a developer machine
+
+The end user never runs these commands. On native Windows x64, use a clean
+checkout of the preview branch, ordinary python.org-compatible CPython
+3.13 x64 with Tcl/Tk, Git and Inno Setup 6:
+
+```powershell
+py -3.13 packaging/windows/build.py
+```
+
+The build pulls dependencies on the **build host**, copies the full runtime
+(excluding its original site-packages), installs pinned upstream Git
+commits, verifies dependency consistency and installed VCS metadata, bundles
+Chromium, stages the existing synthetic tests, writes a version manifest and
+compiles the offline installer. The dependency resolver chooses transitive
+versions at build time; they are recorded in the manifest, not yet in a
+rebuild lock. Upstream distribution license files travel with the packages.
+The build script refuses a dirty checkout or non-Windows/non-x64 runtime.
+Output: `dist/ReflexMesh-Setup-<commit>-x64.exe` and `.exe.sha256`. The
+smaller developer option `--without-bundled-browser` needs installed Chrome/Edge.
+
+The Windows preview workflow builds the full bundle, installs the resulting
+EXE into a fresh path, checks the installed CLI, GUI, DPAPI, runs the
+browser fixture/attachment gate with the **bundled Chromium**, and checks
+uninstall before uploading the installer. No secret is required for these
+checks. A skipped browser check does not qualify as a pass. Manual GUI UX,
+real cloud use, and real portal use are separate evidence.
+
+## Acceptance and boundaries
+
+| Criterion | Evidence required |
+| --- | --- |
+| Install on Windows with no separately installed Python/Git/dependencies | Clean-machine install + launch of the actual EXE; workflow smoke alone is not a clean machine |
+| GUI setup | Real Windows GUI launch, key protection, settings restart; explicit provider check |
+| Existing runtime reuse | Workbench argv/client tests; installed CLI/named-pipe service integration |
+| Attach and export | 1 verified demo + installed service smoke + 2 attach tests × 3 with no skips |
+| Actual Jev | Separate model demo result with model request evidence |
+| Real gov account | Separate limited pilot after local gate and operator privacy review |
+
+Current source-level verification and remaining platform gates: [STATUS](../STATUS.md).

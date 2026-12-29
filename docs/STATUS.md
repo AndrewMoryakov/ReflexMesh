@@ -234,3 +234,23 @@ V0.3 выполнен по [утверждённому протоколу](specs
 
 Обновляйте этот файл при изменении состояния этапа: дата, кодовая база,
 что реализовано, какой проверкой подтверждено и какой gate ещё открыт.
+
+
+## Windows Workbench preview (2026-12-29)
+
+M3 operator entry point: `reflexmesh.workbench` (Tk GUI), per-user configuration
+with optional Windows DPAPI key storage, installer build recipe and Windows
+candidate acceptance runner. UI submits the existing BrowserTask to the
+existing CLI/SessionService, not a separate action loop. Attached model
+consent is explicit and not persisted. Source gate tests cover environment,
+argument construction, settings, tab selection, invalidation of the local
+acceptance marker, contract parsing, and rejection of skipped checks.
+Packaged SOH provenance is read from direct VCS installation metadata
+instead of requiring Git on the user's machine.
+
+Linux source check: 11 Workbench tests (10 passed, one real DPAPI test
+skipped); broad browser tests: 263 run, 130 passed, 128 skipped,
+5 errors because AF_UNIX sockets are blocked in this environment.
+No Windows installer build, actual Windows GUI, live provider, mounted
+browser or government portal is certified by these source checks.
+[Build/acceptance guide](guides/windows-workbench.md).
