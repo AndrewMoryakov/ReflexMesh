@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from reflexmesh.contracts.browser import BrowserTask, MAX_INPUT_BYTES, canonical_origin, PERMISSIONS
-from reflexmesh.runtime.browser_attachment import BrowserAttachment, MAX_DISCOVERY_BYTES, SessionGrant
+from reflexmesh.runtime.browser_attachment import BrowserAttachment, MAX_DISCOVERY_BYTES, SessionGrant, tab_pages
 from reflexmesh.runtime.runner import RuntimeStop
 
 
@@ -216,7 +216,7 @@ def select_tab(profile: Path, consent: bool):
     targets = _discovery(port, "/json/list")
     if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
         raise WorkbenchError("Невозможно прочитать список вкладок.")
-    pages = [t for t in targets if t.get("type") == "page"]
+    pages = tab_pages(targets)
     if len(pages) != 1:
         raise WorkbenchError("Оставьте ровно одну вкладку в браузере ReflexMesh.")
     origin = canonical_origin(pages[0].get("url"))

@@ -19,6 +19,15 @@ from reflexmesh.contracts.browser import canonical_origin, PERMISSIONS
 from reflexmesh.runtime.runner import RuntimeStop
 
 MAX_DISCOVERY_BYTES = 256 * 1024
+# Browser UI that is listed as a "page" target but is not a tab. Edge opens its download
+# flyout after a download. Exact addresses only: any other second page still stops the attempt,
+# and the adapter separately refuses a change of the focused target.
+BROWSER_UI_PAGES = frozenset({"edge://downloads/hub"})
+
+
+def tab_pages(targets: list) -> list:
+    """Page targets of a CDP discovery list that count as tabs."""
+    return [t for t in targets if t.get("type") == "page" and t.get("url") not in BROWSER_UI_PAGES]
 
 
 @dataclass(frozen=True)
@@ -106,7 +115,7 @@ class BrowserAttachment:
         targets = self._get("/json/list")
         if type(targets) is not list or any(type(t) is not dict for t in targets):
             raise RuntimeStop("attachment_unavailable")
-        pages = [t for t in targets if t.get("type") == "page"]
+        pages = tab_pages(targets)
         if len(pages) != 1 or pages[0].get("id") != self.target_id:
             raise RuntimeStop("attachment_scope_changed")
         url = pages[0].get("url")
