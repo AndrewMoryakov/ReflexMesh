@@ -88,6 +88,30 @@ class DownloadObservation(unittest.TestCase):
             with self.assertRaisesRegex(DownloadEvidenceError, "not_detached"):
                 self.inspect()
 
+    def test_detached_handoff_uses_only_own_chain_downloads(self):
+        chain, session = "b" * 32, "c" * 32
+        parent = self.run.parent / ("chain-" + chain)
+        parent.mkdir()
+        attempt = parent / "attempt-2"
+        attempt.mkdir()
+        folder = parent / "downloads-chain"
+        folder.mkdir()
+        (folder / self.file.name).write_bytes(self.data)
+        self.result.update(chain_id=chain, session_id=session)
+        self.result["cleanup"].update(download_scope="chain", download_chain_id=chain,
+                                      download_session_id=session, download_dir=str(folder))
+        self.run = attempt
+        self.save()
+        self.assertEqual(self.inspect()["chain_id"], chain)
+        for changes in ({"download_chain_id": "d" * 32}, {"download_session_id": "d" * 32},
+                        {"download_dir": str(self.folder)}, {"status": "retained"}):
+            old = dict(self.result["cleanup"])
+            self.result["cleanup"].update(changes)
+            self.save()
+            with self.assertRaises(DownloadEvidenceError):
+                self.inspect()
+            self.result["cleanup"] = old
+
     def test_symlink_not_read(self):
         real = self.run / "unrelated.pdf"
         real.write_bytes(self.data)

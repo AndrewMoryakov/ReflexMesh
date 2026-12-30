@@ -60,6 +60,16 @@ class SessionService:
         if type(request) is not dict or type(request.get("op")) is not str:
             return _error("invalid_request")
         op = request["op"]
+        if op in ("operator_status", "operator_decide", "operator_clear"):
+            approvals = getattr(self.core, "approvals", None)
+            if approvals is None or not approvals.authenticates(request.get("operator_key")):
+                return _error("operator_authority_required")
+            if op == "operator_status":
+                return {**approvals.operator_status(), "chains": self.status()["chains"]}
+            if op == "operator_clear":
+                approvals.clear()
+                return {"accepted": True}
+            return {"accepted": approvals.decide(request.get("id"), request.get("decision"))}
         if op in ("execute", "resume"):
             with self._active:
                 if self._stopping.is_set():
@@ -90,11 +100,18 @@ class SessionService:
     def status(self) -> dict:
         chains = []
         for chain in list(self.core.chains.values()):
+            run = self.core.running.get(chain.chain_id)
+            records = getattr(getattr(run, "journal", None), "records", [])
+            latest = records[-1] if records else {}
             chains.append({"chain_id": chain.chain_id, "task_id": chain.task.task_id, "revision": chain.task.revision,
                            "attempts": list(chain.attempts), "session_open": chain.session is not None,
                            "assisting": chain.assist is not None, "closed": chain.closed,
-                           "running": chain.chain_id in self.core.running, "remaining": chain.remaining()})
-        return {"schema_version": SERVICE_SCHEMA, "chains": chains}
+                           "running": run is not None, "remaining": chain.remaining(),
+                           **({"activity": {k: latest.get(k) for k in ("kind", "operation", "action")}}
+                              if latest else {})})
+        approvals = getattr(self.core, "approvals", None)
+        return {"schema_version": SERVICE_SCHEMA, "chains": chains,
+                **({"approvals": approvals.public_status()} if approvals is not None else {})}
 
     def respond(self, raw: bytes) -> bytes:
         """One request's bytes to one response's bytes (both transports)."""

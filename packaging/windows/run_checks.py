@@ -19,6 +19,23 @@ SAFETY = [
     "test_v06_session_safety.SessionSafety.test_supervisor_does_not_release_bootstrap_on_assignment_failure",
     "test_v06_session_safety.WindowsJobAcceptance.test_job_closes_descendant_even_when_service_dies",
 ]
+APPROVALS = [
+    "test_v06_action_approval.Approvals.test_operator_channel_not_agent_status_or_task",
+    "test_v06_action_approval.Approvals.test_always_exact_rule_only_and_reset",
+    "test_v06_action_approval.Approvals.test_basic_and_risky_requires_once",
+    "test_v06_action_approval.Approvals.test_timeout_cancel_and_shutdown_discard_pending",
+    "test_v06_action_approval.Approvals.test_changed_binding_or_failed_gate_never_installs_rule",
+    "test_v06_action_approval.Control.test_deny_never_dispatches_and_once_dispatches_exactly_one",
+    "test_v06_action_approval.Control.test_stale_after_approval_never_retargets",
+    "test_v06_action_approval.Control.test_revoked_permission_while_waiting_does_not_dispatch",
+    "test_v06_action_approval.Control.test_bootstrap_and_verifier_navigation_do_not_bypass_approval",
+    "test_v06_action_approval.Classification.test_basic_links_only_with_positive_structure_and_no_sensitive_hints",
+    "test_v06_action_approval.Classification.test_changed_href_even_same_path_becomes_stale",
+    "test_v06_action_approval.Classification.test_sensitive_inputs_are_never_always_or_basic",
+    "test_v06_action_approval.Watchdogs.test_guard_does_not_allow_auto_confirm_or_corrective_navigation",
+    "test_v06_action_approval.Watchdogs.test_detach_checks_actual_socket_and_default_download_policy",
+    "test_v06_browser_download.DownloadObservation.test_detached_handoff_uses_only_own_chain_downloads",
+]
 ATTACH = [
     "test_v06_browser_real.GenericPath.test_attach_to_running_chromium_keeps_tab_and_profile",
     "test_v06_browser_real.GenericPath.test_attach_to_authenticated_fixture_and_download_statement",
@@ -34,7 +51,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeat", type=int, choices=(1, 3), default=3)
     args = parser.parse_args()
-    if not run(SAFETY) or not run([DEMO]):
+    if not run(SAFETY) or not run(APPROVALS) or not run([DEMO,
+        "test_v06_browser_real.GenericPath.test_operator_approval_does_not_auto_accept_javascript_confirm"]):
         return 1
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from service_smoke import run as service_smoke

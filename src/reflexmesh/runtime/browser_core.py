@@ -199,8 +199,9 @@ class BrowserCore:
 
     def __init__(self, *, chrome: str | None, provider_factory, action_provider: str, out_dir: Path | None = None,
                  sandbox: bool = True, headless: bool = True, checks: dict | None = None,
-                 lease_seconds: float = LEASE_SECONDS, final_probe=None, format_retries: int = 0, attachment=None, ledger=None):
+                 lease_seconds: float = LEASE_SECONDS, final_probe=None, format_retries: int = 0, attachment=None, ledger=None, approvals=None):
         self.attachment = attachment
+        self.approvals = approvals
         self.chrome, self.provider_factory, self.action_provider = chrome, provider_factory, action_provider
         self.format_retries = format_retries
         self.final_probe = final_probe
@@ -223,7 +224,7 @@ class BrowserCore:
         out = chain.out_dir / f"attempt-{seq}" if chain.out_dir else None
         run = BrowserRun(task, chrome=self.chrome, provider_factory=self.provider_factory, action_provider=provider,
                          out_dir=out, sandbox=self.sandbox, headless=self.headless, checks=self.checks, chain=chain,
-                         format_retries=self.format_retries, attachment=self.attachment)
+                         format_retries=self.format_retries, attachment=self.attachment, approvals=self.approvals)
         run.final_probe = self.final_probe
         chain.runs.append(run)
         return run
@@ -278,6 +279,8 @@ class BrowserCore:
     def stop_admission(self) -> None:
         with self._admission_lock:
             self._stopping = True
+            if self.approvals is not None:
+                self.approvals.clear(close=True)
             for run in list(self.running.values()):
                 run.cancel()
             for chain in list(self.chains.values()):

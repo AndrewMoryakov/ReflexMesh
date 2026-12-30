@@ -27,7 +27,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from reflexmesh.contracts.browser import BrowserTask, READ_OPERATIONS, canonical_origin
 from reflexmesh.runtime.runner import RuntimeStop
@@ -133,6 +133,7 @@ class Target:
     option_text: str | None = None
     tab_id: str | None = None
     request: tuple | None = None   # (METHOD, path) a click sends: a link's href, or a submit button's form
+    form_destination: str | None = None
     field_name: str = ""           # a text field's full accessible name: slot `fields` are matched against it, not `name`
     frame_ref: str | None = None   # the frame whose document holds the node, None for the page's own document
     frame_loader: str | None = None   # that frame's document when observed
@@ -244,14 +245,76 @@ def action_identity(prepared: "PreparedBrowserAction") -> str:
     return json.dumps(parts, ensure_ascii=False)
 
 
+def _guard_watchdogs(session):
+    """Pinned Browser Use registers these names before connection/startup.
+    No automatic acceptance of confirm dialogs, replacement tabs or corrective
+    browser navigation outside the controlled gate. Keep pre-navigation checks.
+    Refuse to start if the reviewed registration contract no longer matches.
+    """
+    remove = {
+        "TabCreatedEvent": {"PopupsWatchdog.on_TabCreatedEvent",
+                            "SecurityWatchdog.on_TabCreatedEvent",
+                            "AboutBlankWatchdog.on_TabCreatedEvent"},
+        "TabClosedEvent": {"AboutBlankWatchdog.on_TabClosedEvent"},
+        "NavigationCompleteEvent": {"SecurityWatchdog.on_NavigationCompleteEvent"},
+    }
+    handlers = session.event_bus.handlers
+    matches = []
+    for event, names in remove.items():
+        current = handlers.get(event, [])
+        found = [h for h in current if getattr(h, "__name__", "") in names]
+        if len(found) != len(names) or {h.__name__ for h in found} != names:
+            raise RuntimeStop("adapter_contract_unsupported")
+        matches.append((current, found))
+    for current, found in matches:
+        for handler in found:
+            current.remove(handler)
+
+
+def _guarded_session_class(base, *, attached: bool):
+    class GuardedSession(base):
+        async def attach_all_watchdogs(self):
+            if self._watchdogs_attached:
+                return
+            await super().attach_all_watchdogs()
+            _guard_watchdogs(self)
+
+        async def stop(self):
+            if not attached:
+                return await super().stop()
+            # Upstream reset clears its reference even if client.stop raised.
+            # Capture the actual WebSocket before reset and demand CLOSED, not
+            # just a cleared Python field. Restore Chromium's default download
+            # policy (the previous CDP override is not queryable).
+            from websockets.protocol import State
+
+            self._intentional_stop = True
+            root = self._cdp_client_root
+            ws = getattr(root, "ws", None)
+            restore_failed = root is not None and (ws is None or ws.state is not State.OPEN)
+            if root is not None and ws is not None and ws.state is State.OPEN:
+                try:
+                    await asyncio.wait_for(root.send.Browser.setDownloadBehavior(
+                        params={"behavior": "default", "eventsEnabled": False}), timeout=2.0)
+                except Exception:
+                    restore_failed = True
+            await super().stop()
+            if (restore_failed or self._cdp_client_root is not None or
+                    (root is not None and (ws is None or ws.state is not State.CLOSED))):
+                raise RuntimeStop("attachment_detach_unverified")
+
+    return GuardedSession
+
+
 def _backend_class():
     """SOH's BrowserEnvironment with the browser profile pinned down for a controlled run."""
     from systemone_harness.envs.browser import BrowserEnvironment
 
     class ControlledBackend(BrowserEnvironment):
-        def __init__(self, *, profile_options: dict, **kwargs):
+        def __init__(self, *, profile_options: dict, operator_approvals=False, **kwargs):
             super().__init__(**kwargs)
             self.profile_options = dict(profile_options)
+            self.operator_approvals = operator_approvals
 
         async def _start(self):
             if self._session is not None:
@@ -259,6 +322,8 @@ def _backend_class():
             from browser_use import Tools
             from browser_use.browser import BrowserProfile, BrowserSession
 
+            session_class = (_guarded_session_class(BrowserSession, attached=bool(self.cdp_url))
+                             if self.cdp_url or self.operator_approvals else BrowserSession)
             if self.cdp_url:
                 # Explicitly borrowed browser: do not restore/save its storage, grant
                 # permissions, launch a process or take ownership of a profile.
@@ -272,7 +337,7 @@ def _backend_class():
                     profile = BrowserProfile(cdp_url=self.cdp_url, is_local=False, keep_alive=True,
                                              permissions=[], storage_state=None, user_data_dir=scratch,
                                              **self.profile_options)
-                    self._session = BrowserSession(browser_profile=profile, cdp_url=self.cdp_url, is_local=False)
+                    self._session = session_class(browser_profile=profile, cdp_url=self.cdp_url, is_local=False)
                     resolved = self._session.browser_profile
                     object.__setattr__(resolved, "user_data_dir", None)
                     if (resolved.user_data_dir is not None or resolved.storage_state is not None or
@@ -281,7 +346,7 @@ def _backend_class():
             else:
                 profile = BrowserProfile(headless=self.headless, executable_path=self.executable_path,
                                          user_data_dir=self.user_data_dir, **self.profile_options)
-                self._session = BrowserSession(browser_profile=profile)
+                self._session = session_class(browser_profile=profile)
             await self._session.start()
             self._tools = Tools()
             self._action_model = self._tools.registry.create_action_model()
@@ -294,7 +359,7 @@ class GenericBrowserAdapter:
 
     def __init__(self, task: BrowserTask, *, chrome: str | None, profile_dir: str | None = None,
                  sandbox: bool = True, headless: bool = True, attachment: BrowserAttachment | None = None,
-                 download_parent: Path | None = None):
+                 download_parent: Path | None = None, operator_approvals: bool = False):
         self.task = task
         self.chrome, self.sandbox, self.headless = chrome, sandbox, headless
         self.attachment = attachment
@@ -303,6 +368,7 @@ class GenericBrowserAdapter:
         self._attachment_lease: AttachmentLease | None = None
         self.detach_verified = False
         self._download_parent = download_parent
+        self._operator_approvals = operator_approvals
         self.download_dir: Path | None = None
         if attachment is not None and (profile_dir is not None or chrome is not None):
             raise ValueError("attached browser does not accept a profile or executable")
@@ -368,6 +434,8 @@ class GenericBrowserAdapter:
                        # Out-of-process frames of other sites are not read at all; content of any other-origin frame is
                        # also dropped in `observe`, which is the rule (an other-origin frame of the same site is in-process).
                        "cross_origin_iframes": False}
+            if self._operator_approvals:
+                options["permissions"] = []
             if self.attachment is not None:
                 options["downloads_path"] = str(self.download_dir.resolve())
             # The backend's own text map holds labels, never values: a value reaches the page
@@ -376,7 +444,7 @@ class GenericBrowserAdapter:
                 if self.closed or self._killed:
                     raise RuntimeStop("attachment_changed" if self.attachment is not None else "executor_unavailable")
                 self.backend = _backend_class()(
-                    profile_options=options, headless=self.headless, executable_path=self.chrome, cdp_url=self._attachment_ws,
+                    profile_options=options, operator_approvals=self._operator_approvals, headless=self.headless, executable_path=self.chrome, cdp_url=self._attachment_ws,
                     start_url=None if self.attachment is not None else self.task.start_url, user_data_dir=self.profile_dir,
                     text_chars=MAX_TEXT_CHARS, max_elements=MAX_ELEMENTS,
                     text_values={s.reference: s.reference for s in self.task.slots})
@@ -669,13 +737,14 @@ class GenericBrowserAdapter:
             href = attrs.get("href")
             destination = urljoin(base_of(frames_of), href) if href and kind == "elements" else None
             request = None
+            submission = form_submission(node, base_of(frames_of)) if kind == "elements" else None
             if kind == "elements":
                 request = ("GET", urlsplit(destination).path) if destination else form_request(node, base_of(frames_of))
             nearest = frames_of[0] if frames_of else None
             return Target(kind=kind, key=key, operation=KIND_OPERATION[kind], index=int(key.partition(":")[0]),
                           backend_node_id=node.backend_node_id, target_id=node.target_id, frame_id=node.frame_id,
                           signature=sig, role=sig[1] or sig[0], name=sig[2], destination=destination,
-                          request=request, field_name=self._field_name(node) if kind == "text_fields" else "",
+                          request=request, form_destination=submission[1] if submission else None, field_name=self._field_name(node) if kind == "text_fields" else "",
                           frame_ref=nearest, frame_loader=doc["frames"][nearest]["loader"] if nearest else None, **extra)
 
         if "click" in granted:
@@ -937,6 +1006,162 @@ class GenericBrowserAdapter:
             raise RuntimeStop("invalid_action")
 
     # ── execution ──
+    def _approval_capture(self):
+        """Read the current page; do not extend the last observation's authority."""
+        self._check_attachment()
+        obs, state, nodes, doc = self.backend._run(self._capture())
+        if (not self._origin_allowed(str(doc.get("url") or "")) or
+                any(doc.get(key) != self._doc.get(key) for key in ("url", "target_id", "loader_id", "frame_id"))):
+            self._stale()
+        return obs, state, nodes, doc
+
+    def approval_intent(self, prepared: PreparedBrowserAction, scope: str):
+        from reflexmesh.runtime.action_approval import ActionIntent, digest
+
+        operation = prepared.operation
+        page = str(self.report.get("url") or "")
+        detail = {"operation": operation, "page": page, "task_id": self.task.task_id, "goal": self.task.goal,
+                  "target": "", "destination": "", "reason": "unknown_effect"}
+        if operation in ("wait", "scroll"):
+            self._check_attachment()
+            return ActionIntent(operation, digest(scope, page, prepared.observation_id, prepared.ref),
+                                None, True, detail)
+        obs, state, nodes, doc = self._approval_capture()
+        entry = prepared.target
+        rule = None
+        basic = False
+        actual = None
+        if entry is None:
+            self._stale()
+        if operation == "go_back":
+            if doc.get("previous_url") != entry.destination:
+                self._stale()
+            detail.update(target="Back", destination=entry.destination or "", reason="history_may_resubmit")
+        elif operation == "switch_tab":
+            tab = next((t for t in state.tabs or [] if str(getattr(t, "target_id", "")) == entry.tab_id), None)
+            if tab is None or not self._origin_allowed(str(tab.url or "")):
+                self._stale()
+            detail.update(target=entry.name, destination=str(tab.url), reason="new_tab")
+        else:
+            index, node = self._find(nodes, entry)
+            if node is None or self._signature(node) != entry.signature:
+                self._stale()
+            if entry.frame_ref is not None:
+                frame = doc["frames"].get(entry.frame_ref) or {}
+                if frame.get("loader") != entry.frame_loader or canonical_origin(frame.get("url")) != canonical_origin(page):
+                    self._stale()
+            base = doc["frames"][entry.frame_ref]["url"] if entry.frame_ref else page
+            attrs = dict(node.attributes or {})
+            href = urljoin(base, attrs["href"]) if attrs.get("href") and operation == "click" else None
+            submit = form_submission(node, base) if operation == "click" else None
+            request = ("GET", urlsplit(href).path) if href else (submit[0], urlsplit(submit[1]).path) if submit else None
+            if href != entry.destination or request != entry.request or (submit[1] if submit else None) != entry.form_destination:
+                self._stale()
+            if submit and not self._origin_allowed(submit[1]):
+                raise RuntimeStop("policy_denied")
+            if href and not self._origin_allowed(href):
+                raise RuntimeStop("policy_denied")
+            params = dict(prepared._parameters)
+            expected = (params.get("option", "").partition(":")[0] if operation == "select_option"
+                        else params.get("field") if operation == "type_text" else params.get("element"))
+            if index != expected:
+                self._stale()
+            if operation == "select_option" and f"{index}:{entry.option_text}" not in (obs.candidates.get("options") or {}):
+                self._stale()
+            # Exact observed node and full destination, including parameters. Neither labels nor the model
+            # alone can make a button a routine action. Parent attributes include form/handler context.
+            ancestry = []
+            parent = node.parent_node
+            in_form = False
+            while parent is not None and len(ancestry) < 64:
+                tag = str(parent.tag_name or "").lower()
+                in_form |= tag == "form"
+                ancestry.append((tag, dict(parent.attributes or {})))
+                parent = parent.parent_node
+            full_name = self._field_name(node)
+            actual = (entry.backend_node_id, entry.target_id, entry.frame_ref, entry.frame_loader,
+                      entry.signature, attrs, ancestry, full_name, href, submit, entry.option_text)
+            slot = next((x for x in self.task.slots if x.reference == prepared.slot_ref), None)
+            if operation == "type_text" and (slot is None or full_name != entry.field_name or
+                                             prepared._text is None or prepared._text._value != slot.value):
+                self._stale()
+            detail.update(target=full_name or entry.name or entry.role,
+                          destination=href or (submit[1] if submit else ""),
+                          **({"method": request[0]} if request else {}),
+                          **({"option": entry.option_text} if entry.option_text is not None else {}))
+            if slot is not None:
+                detail.update(slot_ref=slot.reference, value=slot.value if slot.sensitivity == "normal" else None,
+                              secret=slot.sensitivity != "normal")
+                actual = (*actual, slot.reference, slot.sensitivity, digest(slot.value))
+            # Positive structural allowlist, plus a conservative hint veto (not a semantic proof).
+            # Javascript listeners and even GET can still have side effects. Workbench discloses this.
+            hints = " ".join((full_name, href or "", str(attrs.get("id", "")), str(attrs.get("name", "")),
+                              str(attrs.get("autocomplete", "")))).lower()
+            sensitive_hint = re.search(
+                r"delete|remove|destroy|payment|checkout|transfer|purchase|refund|withdraw|reset|revoke|disable|cancel|sign(?:out|ature)|logout|"
+                r"password|passwd|otp|one.time|credit.card|confirm|submit|unsubscribe|"
+                r"удал|оплат|плат[её]ж|перев[ое]д|купить|подпис|отправ|подтверд|парол|код.?подтвер|выход|отмен|сброс|отозв",
+                unquote(hints))
+            inline_handlers = any(str(k).lower().startswith("on") for _, a in ancestry for k in a) or any(
+                str(k).lower().startswith("on") for k in attrs)
+            ordinary_link = False
+            if operation == "click" and href:
+                parts = urlsplit(href)
+                ordinary_link = (entry.signature[0] == "a" and entry.role in ("a", "link") and
+                                 canonical_origin(href) == canonical_origin(page) and not parts.query and
+                                 not parts.fragment and parts.username is None and parts.password is None and
+                                 "download" not in attrs and not any("method" in str(k).lower() for k in attrs) and
+                                 attrs.get("target", "_self") in ("", "_self") and
+                                 not submit and not in_form and not entry.frame_ref and parent is None and
+                                 not sensitive_hint and not inline_handlers)
+            if ordinary_link:
+                basic = True
+                detail["reason"] = "ordinary_link"
+            # Exact non-secret field/slot may be remembered after individual operator review.
+            # Not automatic in basic mode: input can autosave. Credentials and unknown fields cannot be remembered.
+            ordinary_field = (operation == "type_text" and slot is not None and slot.sensitivity == "normal" and
+                              entry.signature[0] in ("input", "textarea") and
+                              entry.signature[3] in ("", "text", "search", "email", "tel", "url", "number") and
+                              attrs.get("autocomplete", "") in ("", "off") and not entry.frame_ref and
+                              not sensitive_hint and not inline_handlers and parent is None)
+            ordinary_select = (operation == "select_option" and entry.signature[0] == "select" and
+                               entry.option_text is not None and "multiple" not in attrs and
+                               not entry.frame_ref and not sensitive_hint and not inline_handlers and parent is None)
+            if ordinary_field:
+                detail["reason"] = "normal_field_may_autosave"
+                if entry.signature[3] == "search" and entry.role == "searchbox":
+                    basic = True
+                    detail["reason"] = "search_field"
+            if ordinary_select:
+                detail["reason"] = "selection_may_autosave"
+            if ordinary_link or ordinary_field or ordinary_select:
+                rule = digest(scope, page, doc["target_id"], doc["loader_id"], operation, actual,
+                              essential_text(obs.text) if ordinary_field or ordinary_select else None)
+            if submit:
+                detail["reason"] = "form_submission"
+            elif slot is not None and slot.sensitivity != "normal":
+                detail["reason"] = "secret_input"
+        # Current observation identity, exact discovered command, full visible state and interactive
+        # attributes. Changes since operator approval invalidate it; no page content leaves the process.
+        controls = sorted((str(i), getattr(n, "backend_node_id", None), self._signature(n),
+                           dict(n.attributes or {})) for i, n in nodes.items())
+        binding = digest(scope, prepared.observation_id, prepared.ref, prepared.operation,
+                         prepared._parameters, doc, actual, essential_text(obs.text), controls,
+                         detail.get("destination"))
+        return ActionIntent(operation, binding, rule, basic, detail)
+
+    def reopen_intent(self, scope: str):
+        from reflexmesh.runtime.action_approval import ActionIntent, digest
+
+        obs, _, nodes, doc = self._approval_capture()
+        page = str(self.report["url"])
+        return ActionIntent("navigate", digest(scope, "reopen", doc, essential_text(obs.text),
+                                               sorted((str(i), self._signature(n), dict(n.attributes or {}))
+                                                      for i, n in nodes.items())),
+                            None, False, {"operation": "navigate", "page": page, "destination": page,
+                                          "task_id": self.task.task_id, "goal": self.task.goal, "target": "Reopen",
+                                          "reason": "reopen_may_have_effect"})
+
     def execute_prepared(self, prepared: PreparedBrowserAction, action_id: int):
         if type(prepared) is not PreparedBrowserAction:
             raise RuntimeStop("adapter_contract_unsupported")

@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 import unittest
@@ -187,6 +188,43 @@ class GenericPath(BrowserCase):
         attachment = BrowserAttachment(f"http://127.0.0.1:{port}", targets[0]["id"])
         return process, sentinel, attachment
 
+    def test_operator_approval_does_not_auto_accept_javascript_confirm(self):
+        from reflexmesh.runtime.action_approval import ApprovalBroker
+
+        broker = ApprovalBroker("ask", "a" * 64)
+        task = self.task(start="/fx/confirm-gate", goal="Open the synthetic confirmation dialog.",
+                         permissions=["navigate", "click", "wait"])
+        run = self.start(task, label_script([{"action": "click", "element": "Open confirmation"},
+                                            {"action": "wait"}, {"action": "finish"}]), approvals=broker)
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(run.run)
+            seen = set()
+            opened_at = None
+            try:
+                until = time.monotonic() + 85
+                while time.monotonic() < until:
+                    for request in broker.operator_status()["pending"]:
+                        if request["id"] not in seen:
+                            self.assertIn(request["operation"], ("navigate", "click"))
+                            self.assertTrue(broker.decide(request["id"], "once"))
+                            seen.add(request["id"])
+                    kinds = [row["kind"] for row in SITE.FX_HITS]
+                    self.assertNotIn("confirm-accepted", kinds)
+                    if "confirm-open" in kinds:
+                        if opened_at is None:
+                            opened_at = time.monotonic()
+                        if time.monotonic() - opened_at >= 2:
+                            break
+                    if future.done() and opened_at is None:
+                        break
+                    time.sleep(.05)
+                self.assertIsNotNone(opened_at, "the synthetic dialog was never reached")
+            finally:
+                run.cancel()
+            result = future.result(timeout=30)
+        self.assertTrue(any(row["operation"] == "click" for row in result["actions"]))
+        self.assertNotIn("confirm-accepted", [row["kind"] for row in SITE.FX_HITS])
+
     def test_attach_to_running_chromium_keeps_tab_and_profile(self):
         """Opt-in real-browser evidence: the operator starts Chrome before ReflexMesh.
         A deliberately different start_url must not replace the existing page.
@@ -225,9 +263,32 @@ class GenericPath(BrowserCase):
                              "anchor_slot_ref": "anchor@1", "field_name": "Документ", "output_key": "document"}}])
         provider = label_script([{"action": "click", "element": "Скачать выписку ИЛС"}, {"action": "finish"}])
         out = Path(self.out.name) / "export"
+        from reflexmesh.runtime.action_approval import ApprovalBroker
+        broker = ApprovalBroker("ask", "a" * 64)
         run = BrowserRun(task, chrome=None, provider_factory=lambda: (provider, "script:label", None),
-                         action_provider="script", out_dir=out, attachment=attachment)
-        result = run.run()
+                         action_provider="script", out_dir=out, attachment=attachment, approvals=broker)
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(run.run)
+            approved = False
+            try:
+                aid = None
+                while not future.done():
+                    pending = broker.operator_status()["pending"]
+                    for request in pending:
+                        if request["id"] == aid:
+                            continue
+                        self.assertEqual(request["operation"], "click")
+                        self.assertFalse(approved, "unexpected second export approval")
+                        self.assertNotIn("/documents/export/statement", [r["path"] for r in SITE.REQUESTS])
+                        aid = request["id"]
+                        self.assertTrue(broker.decide(aid, "once"))
+                        approved = True
+                    time.sleep(.05)
+                result = future.result()
+                self.assertTrue(approved, result)
+            finally:
+                if not future.done():
+                    run.cancel()
         self.assertEqual(result["cleanup"]["status"], "detached", result)
         self.assertNotEqual(result["attempt_status"], "completed")
         self.assertIsNone(process.poll())

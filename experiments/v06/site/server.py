@@ -164,6 +164,13 @@ def fx(kind: str, port: int) -> bytes | None:
                   " document.getElementById('slot').innerHTML = '<label for=\"word\">Comment</label>"
                   "<input id=\"word\" name=\"word\" type=\"text\"><button type=\"submit\">Send comment</button>'; });</script>")
         return page("Feedback", hit + '<button type="button" id="more">Add a comment</button><div id="slot"></div></form>' + script)
+    if kind == "confirm-gate":
+        # Independent server witness before the JS dialogue and only after OK.
+        script = ("<script>document.getElementById('arm').addEventListener('click', async () => {"
+                  "await fetch('/fx/hit/confirm-open', {method:'POST'});"
+                  "if(confirm('Apply this synthetic change?')) "
+                  "await fetch('/fx/hit/confirm-accepted', {method:'POST'}); });</script>")
+        return page("Confirm gate", '<button id="arm">Open confirmation</button>' + script)
     if kind == "twins":      # F02: two forms whose buttons have the same role and name
         forms = "".join(f'{hit}<input type="hidden" name="word" value="{w}"><button type="submit">Send</button></form>'
                         for w in ("first", "second"))

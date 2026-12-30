@@ -158,6 +158,9 @@ LOC-оценки и сроки не заменяют критерии приём
 отдельными gates; модельный режим по умолчанию V0.6 не принят этими изменениями.
 
 M3 safety candidate (2026-12-30): operator-grant scope and replay-admission
-ledger, shutdown fence, Windows Job Object reuse. Windows acceptance and
-specific-action approvals are not yet established; see STATUS. The old
-Windows Agent branch is frozen, not a second product path.
+ledger, shutdown fence, Windows Job Object reuse; follow-up source candidate
+adds Workbench ask/basic and exact once/always approval, guarded watchdogs,
+chain-scoped download inspection and local history. Windows acceptance
+remains pending (installed deny/once, dialog, managed attached export).
+No live account or completed promotion. Safe upgrade gate remains open;
+see STATUS. The old Windows Agent branch is frozen, not a second product path.

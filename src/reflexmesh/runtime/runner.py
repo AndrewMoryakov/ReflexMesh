@@ -28,6 +28,7 @@ PROFILE_CLEANUP_SECONDS = 2.0
 STOP_CODES = {"cancel_requested": "cancelled", "deadline": "incomplete",
               "step_limit": "incomplete", "model_call_limit": "incomplete",
               "effect_unknown": "incomplete",
+              "approval_denied": "blocked", "approval_expired": "incomplete", "approval_revoked": "blocked", "approval_queue_full": "blocked",
               "policy_denied": "blocked", "invalid_action": "blocked",
               "adapter_contract_unsupported": "blocked", "no_admissible_action": "blocked"}
 

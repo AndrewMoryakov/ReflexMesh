@@ -276,3 +276,37 @@ service/browser gates and real sites NOT RUN. The installed acceptance now
 includes the new gates and an attempted duplicate submit on the synthetic site.
 One-action operator approval, backend background effects, post-handoff download
 verification and safe upgrades are still open. No readiness promotion.
+
+## M3 Action approvals candidate (2026-12-30)
+
+Follow-up over `feat/windows-session-safety` 9087e8d: Workbench starts both
+managed modes with a separate in-memory operator key and approval broker
+(ask/basic, one-use/exact remembered permission, deny/expiry/revoke).
+Approvals are bound to live prepared targets, rechecked after waiting and
+consumed before gate commit; they do not prove external effects. Legacy
+CLI/embedding without broker has the earlier task grant semantics. See
+[ADR-0004](architecture/ADR-0004-session-authority-and-admission.md).
+
+Guarded pinned Browser Use source removes automatic JS confirm acceptance,
+corrective navigation/close and blank-tab recovery callbacks in managed
+sessions; borrowed detach checks the original WebSocket CLOSED state and
+restores the default download policy. Chain-owned downloads are inspectable
+from a final detached attempt after handoff. Workbench shows pending approvals
+and metadata-only history. Exact behavior of Browser Use inside one driver
+command, third-party scripts, network effects and ability of arbitrary
+same-user processes to bypass this application are not secured by the broker.
+
+Source regression: 240 collected, 138 passed, 102 skipped, zero failures.
+Includes 14 action approval/guard tests, negative cross-chain artifact paths,
+and Workbench mode/history tests. Command: `PYTHONPATH=src:tests python -m
+unittest test_v06_action_approval test_v06_browser_download
+test_v06_session_safety test_windows_workbench test_v06_browser_attachment
+test_v06_browser_contract test_v06_browser_control test_v06_browser_handoff
+test_v06_browser_portability test_v06_browser_providers test_v06_cli_plumbing
+test_v06_browser_real -q`. No real Chromium/backend packages, Windows DPAPI,
+Job, installed service/GUI or real portal were exercised. New installed gate
+requires synthetic denied save with zero business writes, exactly one approved
+save, rejection of agent-side approval, no automatic JS confirm acceptance
+after the real dialog is reached, and approved fixture export. Native local
+acceptance/actual EXE, managed browser capture/detach and safe upgrades are
+still open; no readiness promotion.

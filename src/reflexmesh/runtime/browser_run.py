@@ -282,8 +282,10 @@ class CriteriaVerifier:
 class BrowserControlledEnvironment:
     """SystemOneHarness `Environment` whose every command passes admission and the dispatch gate."""
 
-    def __init__(self, inner: GenericBrowserAdapter, gate: AttemptGate, journal: Journal, task: BrowserTask):
+    def __init__(self, inner: GenericBrowserAdapter, gate: AttemptGate, journal: Journal, task: BrowserTask,
+                 *, approvals=None, approval_scope=None):
         self.inner, self.gate, self.journal, self.task = inner, gate, journal, task
+        self.approvals, self.approval_scope = approvals, approval_scope
         self.last_stop: str | None = None
         self.uncertain = False
         self.observed_revision: int | None = None
@@ -321,6 +323,42 @@ class BrowserControlledEnvironment:
         self.last_stop = reason
         return RuntimeStop(reason)
 
+    def _authorized_commit(self, classification, operation, intent_factory=None, refresh=None):
+        def commit():
+            return self.gate.commit_dispatch_seq(classification, operation=operation,
+                                                 revision=self.observed_revision)
+        if self.approvals is None:
+            return commit()
+        intent = intent_factory()
+        self.journal.emit("operator_authorization_requested", operation=operation)
+        try:
+            permit = self.approvals.authorize(intent, self.gate)
+            # Interactive consent is for the exact prepared action, not a future model proposal.
+            # The second capture refuses DOM, navigation, payload or target changes while we waited.
+            if permit.source in ("once", "always"):
+                if refresh is not None:
+                    refresh()
+                current = intent_factory()
+                if current.binding != intent.binding or current.rule != intent.rule:
+                    raise RuntimeStop("stale_target")
+                intent = current
+            result = self.approvals.commit(permit, intent, commit)
+        except RuntimeStop as exc:
+            self.journal.emit("operator_authorization_refused", operation=operation, reason=exc.reason)
+            raise
+        self.journal.emit("operator_authorization_committed", operation=operation, source=permit.source,
+                          action_id=result[0])
+        return result
+
+    def _bootstrap_intent(self):
+        from reflexmesh.runtime.action_approval import ActionIntent, digest
+
+        return ActionIntent("navigate", digest(self.approval_scope, self.task.task_id, self.task.revision,
+                                               self.task.start_url), None, False,
+                            {"operation": "navigate", "task_id": self.task.task_id, "goal": self.task.goal,
+                             "page": "", "destination": self.task.start_url, "target": "Start",
+                             "reason": "initial_navigation"})
+
     def reset(self, goal):
         """The first navigation is a dispatch like any other: permission, step, gate, journal. A continued
         attempt has none: it looks at the page the session is on (section 10)."""
@@ -333,8 +371,7 @@ class BrowserControlledEnvironment:
             raise self._stop("policy_denied")
         self.observed_revision = self.gate.revision()
         try:
-            action_id, gate_seq = self.gate.commit_dispatch_seq("nontext", operation="navigate",
-                                                                revision=self.observed_revision)
+            action_id, gate_seq = self._authorized_commit("nontext", "navigate", self._bootstrap_intent)
             if self.gate.slot_sink is not None:
                 # Every committed dispatch is accounted for in the slot ledger, the first one included.
                 self.gate.slot_sink.commit(action_id, "nontext", None)
@@ -389,8 +426,8 @@ class BrowserControlledEnvironment:
             self.gate.reserve_step()
             self.journal.put(("proposal", {"action": "navigate", "producer": "verifier"}))
             self.observed_revision = self.gate.revision()
-            action_id, gate_seq = self.gate.commit_dispatch_seq("nontext", operation="navigate",
-                                                                revision=self.observed_revision)
+            action_id, gate_seq = self._authorized_commit("nontext", "navigate",
+                                                                lambda: self.inner.reopen_intent(self.approval_scope))
             if self.gate.slot_sink is not None:
                 self.gate.slot_sink.commit(action_id, "nontext", None)
         except RuntimeStop:
@@ -486,13 +523,17 @@ class BrowserControlledEnvironment:
             return SkippedAction()
         classification = "text" if prepared.action == "type_text" else "nontext"
         try:
-            action_id, gate_seq = self.gate.commit_dispatch_seq(classification, operation=operation,
-                                                                revision=self.observed_revision)
+            def refresh():
+                nonlocal prepared
+                prepared = self.inner.prepare(action, params)
+            action_id, gate_seq = self._authorized_commit(
+                classification, operation, lambda: self.inner.approval_intent(prepared, self.approval_scope), refresh)
             if self.gate.slot_sink is not None:
                 self.gate.slot_sink.commit(action_id, classification, prepared.slot_ref)
         except RuntimeStop as exc:
-            if exc.reason == "stale_policy":
-                self.journal.put(("reobserve", "stale_policy"))
+            if exc.reason in ("stale_policy", "stale_target"):
+                self.journal.put(("rejected", exc.reason))
+                self.journal.put(("reobserve", exc.reason))
                 return SkippedAction()
             self.journal.put(("rejected", exc.reason))
             raise self._stop(exc.reason) from None
@@ -708,7 +749,8 @@ class BrowserRun:
     def __init__(self, task: BrowserTask, *, chrome: str | None, provider_factory, action_provider: str,
                  out_dir: Path | None = None, sandbox: bool = True, headless: bool = True,
                  attempt_id: str | None = None, checks: dict | None = None, chain=None, format_retries: int = 0,
-                 attachment=None):
+                 attachment=None, approvals=None):
+        self.approvals = approvals
         self.task, self.chrome = task, chrome
         self.attachment = attachment
         self.format_retries = format_retries   # asking a model again after a malformed reply (mode chat only)
@@ -751,6 +793,8 @@ class BrowserRun:
                 importlib.metadata.version(module.replace("_", "-"))
             except importlib.metadata.PackageNotFoundError:
                 return f"{module}_not_installed"
+        if self.approvals is not None and importlib.metadata.version("browser-use") != "0.13.10":
+            return "approval_backend_version_unsupported"
         if self.attachment is not None:
             if self.chrome is not None:
                 return "attachment_conflicting_launch"
@@ -906,11 +950,17 @@ class BrowserRun:
             self.adapter, chain.session = chain.session, None
         else:
             self.adapter = GenericBrowserAdapter(self.task, chrome=self.chrome, sandbox=self.sandbox,
-                                                 headless=self.headless, attachment=self.attachment, download_parent=self.out_dir)
+                                                 headless=self.headless, attachment=self.attachment,
+                                                 download_parent=chain.out_dir if chain is not None else self.out_dir,
+                                                 operator_approvals=self.approvals is not None)
         # The slot ledger and the task revision are this attempt's: a continued session is rebound to them.
         self.adapter.rebind_task(self.task)
         self.adapter.bind_runtime(self.registry, self.slot_evidence.sink)
-        controlled = BrowserControlledEnvironment(self.adapter, self.gate, self.journal, self.task)
+        scope = (self.attachment.grant.browser_ws + "/" + self.attachment.target_id
+                 if self.attachment is not None and self.attachment.grant is not None else
+                 chain.chain_id if chain is not None else self.attempt_id)
+        controlled = BrowserControlledEnvironment(self.adapter, self.gate, self.journal, self.task,
+                                                  approvals=self.approvals, approval_scope=scope)
         controlled.verifier = self.verifier
         # A restart is a first navigation in the same session: through the same gate, budget and journal.
         controlled.continued = (continued or self.attachment is not None) and not self.restart
@@ -1504,10 +1554,13 @@ class BrowserRun:
         adapter = self.adapter
         if adapter is None:
             return {"status": "not_created"}
+        download_scope = ({"download_scope": "chain", "download_chain_id": self.chain.chain_id,
+                           "download_session_id": self.chain.session_id}
+                          if self.chain is not None and self.attachment is not None else {})
         if self.retained:
             # Handed to the chain: the browser stays open under its lease; the chain closes it.
             return {"status": "retained", "session_id": self.chain.session_id, "profile_removed": False,
-                    **({"browser_owned": False, "download_dir": str(adapter.download_dir.resolve())
+                    **({"browser_owned": False, **download_scope, "download_dir": str(adapter.download_dir.resolve())
                          if adapter.download_dir is not None else None} if self.attachment is not None else {})}
         if self.attachment is not None:
             try:
@@ -1516,7 +1569,7 @@ class BrowserRun:
                 pass
             return {"status": "detached" if adapter.detach_verified else "unknown",
                     "profile_removed": False, "browser_owned": False,
-                    "connection_quarantined": not adapter.detach_verified,
+                    "connection_quarantined": not adapter.detach_verified, **download_scope,
                     "download_dir": str(adapter.download_dir.resolve()) if adapter.download_dir is not None else None}
         profile = adapter.profile_dir
         try:
