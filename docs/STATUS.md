@@ -310,3 +310,18 @@ save, rejection of agent-side approval, no automatic JS confirm acceptance
 after the real dialog is reached, and approved fixture export. Native local
 acceptance/actual EXE, managed browser capture/detach and safe upgrades are
 still open; no readiness promotion.
+
+## M3 Windows build evidence candidate (2026-12-30)
+
+Follow-up over `feat/windows-action-permissions` d998c76: each build reserves a
+fresh output directory, the local helper checks for an existing installation
+before building, and installed acceptance checks the candidate checksum and
+full source commit in the installed manifest. A checksum-bound JSON receipt is
+written only after CLI, GUI smoke, DPAPI, the no-skip browser gate (including
+3 repetitions of both attachment cases), and uninstall succeed; the EXE is
+hashed again before publication. This is unsigned local evidence, not a
+clean-machine or production readiness guarantee. CI layout is aligned but CI
+was not run. Linux regression of the preceding 240 checks plus two new
+fresh-output tests: 242 collected, 140 passed, 102 skipped, zero failures.
+PowerShell, native installer, real providers and the portal remain untested;
+safe upgrade/migration is not implemented.
