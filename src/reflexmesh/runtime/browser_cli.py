@@ -153,8 +153,12 @@ def serve_browser(args) -> int:
     from reflexmesh.runtime.request_ledger import RequestLedger
 
     # Workbench releases this barrier only after assigning the process to its Windows Job.
-    if getattr(args, "wait_supervisor", False) and sys.stdin.buffer.readline(16) != b"start\n":
+    supervised = getattr(args, "wait_supervisor", False)
+    if supervised and sys.stdin.buffer.readline(16) != b"start\n":
         return _error("supervisor_unavailable")
+    mode = getattr(args, "approval_mode", None)
+    if mode and not supervised:
+        return _error("operator_channel_required")
     try:
         attachment = attachment_setup(args)
         provider_factory, checks = provider_setup(args)
@@ -168,9 +172,20 @@ def serve_browser(args) -> int:
         os.chmod(state, 0o700)
     except OSError:
         return _error("output_unavailable")
+    approvals = None
+    if mode:
+        from reflexmesh.runtime.action_approval import ApprovalBroker
+        try:
+            raw = sys.stdin.buffer.readline(66)
+            if len(raw) != 65 or not raw.endswith(b"\n"):
+                raise ValueError()
+            approvals = ApprovalBroker(mode, raw[:-1].decode("ascii"),
+                                       expires_at=attachment.grant.expires_at if attachment else float("inf"))
+        except (ValueError, UnicodeError):
+            return _error("operator_channel_required")
     core = BrowserCore(chrome=chrome, provider_factory=provider_factory, action_provider=args.action_provider,
                        out_dir=state, sandbox=sandbox, headless=not getattr(args, "headed", False),
-                       checks=checks, lease_seconds=args.lease_seconds, attachment=attachment,
+                       checks=checks, lease_seconds=args.lease_seconds, attachment=attachment, approvals=approvals,
                        ledger=RequestLedger(Path(args.request_ledger) if getattr(args, "request_ledger", None) else state / "requests.sqlite3"))
     service = SessionService(core, args.socket)
     try:

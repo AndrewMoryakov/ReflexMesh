@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
 import subprocess
 import threading
 import tkinter as tk
@@ -32,6 +33,14 @@ class Workbench:
         self.chain = None
         self.last_result = None
         self.checked_tab = None
+        self.operator_key = None
+        self.approval_events = queue.Queue()
+        self.approval_polling = False
+        self.approval_sending = False
+        self.pending_approvals = []
+        self.selected_approval = None
+        self.approval_seen = set()
+        self.history_rows = []
         self.data.mkdir(parents=True, exist_ok=True)
         default = core.Settings(chrome=core.find_browser(self.bundle))
         warning = ""
@@ -77,6 +86,8 @@ class Workbench:
         self.endpoint = tk.StringVar(value=settings.endpoint)
         self.chrome = tk.StringVar(value=settings.chrome or default.chrome)
         self.consent = tk.BooleanVar(value=False)
+        self.approval_mode = tk.StringVar(value="Спрашивать")
+        self.approval_message = tk.StringVar(value="Сервис остановлен.")
         self.message = tk.StringVar(value=warning or "Настройте модель и выполните локальную проверку.")
         self.check_message = tk.StringVar()
         self.tab_message = tk.StringVar(value="Выделенный браузер ещё не проверен.")
@@ -87,11 +98,16 @@ class Workbench:
         self.setup = ttk.Frame(self.notebook, padding=18)
         self.browser = ttk.Frame(self.notebook, padding=18)
         self.tasks = ttk.Frame(self.notebook, padding=18)
-        for label, page in (("Настройка", self.setup), ("Браузер и сервис", self.browser), ("Задания", self.tasks)):
+        self.permissions = ttk.Frame(self.notebook, padding=18)
+        self.history = ttk.Frame(self.notebook, padding=18)
+        for label, page in (("Настройка", self.setup), ("Браузер и сервис", self.browser),
+                            ("Задания", self.tasks), ("Разрешения", self.permissions), ("История", self.history)):
             self.notebook.add(page, text=label)
         self._setup_page()
         self._browser_page()
         self._tasks_page()
+        self._permissions_page()
+        self._history_page()
         footer = ttk.Frame(root, padding=(20, 7))
         footer.pack(fill="x")
         self.progress = ttk.Progressbar(footer, mode="indeterminate", length=90)
@@ -104,6 +120,7 @@ class Workbench:
         self._buttons()
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(100, self._drain)
+        root.after(500, self._poll_approvals)
 
     def _section(self, page, title):
         box = ttk.LabelFrame(page, text=title)
@@ -142,7 +159,7 @@ class Workbench:
         ttk.Label(box, text="Chrome / Edge обнаруживаются автоматически. Комплектный Chromium — резервный вариант.", wraplength=780).grid(row=2, column=0, columnspan=3, sticky="w", pady=4)
         box = self._section(self.setup, "Проверка установки")
         ttk.Label(box, textvariable=self.check_message, wraplength=780).grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(box, text="Локальный сценарий, сервис и три повтора подключения и выгрузки тестового PDF. Без ключей и реальных аккаунтов.",
+        ttk.Label(box, text="Локальные сценарии, подтверждения и три повтора подключения и выгрузки тестового PDF. Без ключей и реальных аккаунтов.",
                   wraplength=780).grid(row=1, column=0, columnspan=3, sticky="w", pady=4)
         self.check_button = ttk.Button(box, text="Проверить установку", style="Primary.TButton", command=self.test_install)
         self.check_button.grid(row=2, column=0, sticky="w")
@@ -160,8 +177,12 @@ class Workbench:
         ttk.Checkbutton(box, text="Разрешаю передачу наблюдений этой вкладки выбранной модели", variable=self.consent).grid(row=3, column=0, columnspan=3, sticky="w", pady=8)
         ttk.Label(box, text="Jev / Chat отправляют данные в OpenRouter (включая видимые персональные сведения). Laya — локальному серверу. Не вводите пароль или код во время управления. Экспериментальный режим не подтверждает полное выполнение задачи.",
                   wraplength=780).grid(row=4, column=0, columnspan=3, sticky="w")
+        ttk.Label(box, text="Режим разрешений (для обоих видов сессии)").grid(row=5, column=0, sticky="w", pady=5)
+        self.mode_entry = ttk.Combobox(box, textvariable=self.approval_mode, state="readonly",
+                                      values=("Спрашивать", "Основные автоматически"), width=27)
+        self.mode_entry.grid(row=5, column=1, columnspan=2, sticky="ew")
         self.attach_button = ttk.Button(box, text="Подключить сессию", style="Primary.TButton", command=lambda: self.start(True))
-        self.attach_button.grid(row=5, column=0, sticky="w", pady=(8, 0))
+        self.attach_button.grid(row=6, column=0, sticky="w", pady=(8, 0))
         box = self._section(self.browser, "Новый браузер")
         ttk.Label(box, text="Сервис откроет новую управляемую сессию при получении задания. Данные страницы передаются выбранной модели.",
                   wraplength=780).grid(row=0, column=0, columnspan=3, sticky="w", pady=4)
@@ -197,6 +218,229 @@ class Workbench:
         ttk.Label(box, text="Произвольный текст не заменяет контракт задачи: цель, операции, лимиты и критерии подготавливает вызывающий агент.",
                   wraplength=780).grid(row=2, column=0, columnspan=3, sticky="w", pady=6)
 
+    def _permissions_page(self):
+        ttk.Label(self.permissions, textvariable=self.approval_message, wraplength=800).pack(anchor="w", pady=(0, 6))
+        ttk.Label(self.permissions, text="Прокрутка и ожидание разрешены в рамках задания. «Основные автоматически» добавляет обычные ссылки того же сайта и поля поиска. "
+                  "Отправка форм, секреты и неизвестные эффекты требуют отдельного решения. Даже ссылка или ввод могут вызвать изменения на сайте.",
+                  wraplength=800).pack(anchor="w", pady=(0, 8))
+        self.approval_list = tk.Listbox(self.permissions, height=3, exportselection=False,
+                                        font=("Segoe UI", 10), relief="flat")
+        self.approval_list.pack(fill="x")
+        self.approval_list.bind("<<ListboxSelect>>", self._select_approval)
+        detail_box = ttk.Frame(self.permissions)
+        detail_box.pack(fill="both", expand=True, pady=8)
+        scroll = ttk.Scrollbar(detail_box, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        self.approval_detail = tk.Text(detail_box, height=10, wrap="word", state="disabled",
+                                       font=("Segoe UI", 10), relief="flat", padx=8, pady=8,
+                                       yscrollcommand=scroll.set)
+        self.approval_detail.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=self.approval_detail.yview)
+        bar = ttk.Frame(self.permissions)
+        bar.pack(fill="x")
+        self.deny_button = ttk.Button(bar, text="Отклонить", command=lambda: self._decide_approval("deny"))
+        self.deny_button.pack(side="left")
+        self.once_button = ttk.Button(bar, text="Разрешить один раз", style="Primary.TButton",
+                                      command=lambda: self._decide_approval("once"))
+        self.once_button.pack(side="left", padx=8)
+        self.always_button = ttk.Button(bar, text="Всегда в этой сессии", command=lambda: self._decide_approval("always"))
+        self.always_button.pack(side="left")
+        self.clear_button = ttk.Button(bar, text="Забыть правила", command=self._clear_approvals)
+        self.clear_button.pack(side="right")
+        ttk.Label(self.permissions, text="«Всегда» — тот же документ, элемент, операция и данные. Разрешение исчезает при перезапуске; "
+                  "новый или изменившийся элемент может потребовать подтверждение. Отказ не отменяет предыдущие действия.",
+                  wraplength=800).pack(anchor="w", pady=(8, 0))
+        self._approval_buttons()
+
+    def _approval_buttons(self):
+        p = self.selected_approval
+        enabled = self.ready and p is not None and not self.approval_sending
+        for button, active in ((self.deny_button, enabled), (self.once_button, enabled),
+                               (self.always_button, enabled and p.get("can_remember") is True),
+                               (self.clear_button, self.ready and not self.approval_sending)):
+            button.configure(state="normal" if active else "disabled")
+
+    def _select_approval(self, _event=None):
+        indices = self.approval_list.curselection()
+        self.selected_approval = self.pending_approvals[indices[0]] if indices and indices[0] < len(self.pending_approvals) else None
+        self._render_approval()
+
+    def _render_approval(self):
+        p = self.selected_approval
+        actions = {"click": "Клик", "type_text": "Ввод текста", "select_option": "Выбор значения",
+                   "navigate": "Переход", "go_back": "Назад", "switch_tab": "Переключение вкладки"}
+        reasons = {"ordinary_link": "Обычная ссылка (эффект GET не гарантирован)",
+                   "normal_field_may_autosave": "Ввод может автоматически сохранить данные",
+                   "search_field": "Обычное поле поиска; сайт может отправить значение",
+                   "selection_may_autosave": "Выбор может автоматически сохранить данные",
+                   "form_submission": "Отправка формы может иметь внешний эффект",
+                   "secret_input": "Секретные данные; только одноразовое разрешение",
+                   "initial_navigation": "Первый переход в новой сессии",
+                   "reopen_may_have_effect": "Повторное открытие страницы для проверки",
+                   "history_may_resubmit": "Переход по истории может иметь внешний эффект",
+                   "new_tab": "Новая вкладка", "unknown_effect": "Эффект заранее неизвестен"}
+        if p:
+            # Browser labels are untrusted plain text, never an instruction or markup in this UI.
+            # Display exact destinations and ordinary input; do not truncate values silently.
+            value = ("•••• (секрет)" if p.get("secret") else p.get("value"))
+            def show(value):
+                # Prevent a label/value containing newlines or bidi controls from forging UI labels.
+                text = json.dumps(str(value), ensure_ascii=False)
+                return "".join(f"\\u{ord(c):04x}" if c in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069" else c for c in text)
+            detail = (f"Операция: {actions.get(p.get('operation'), p.get('operation'))}\n"
+                      f"Причина: {reasons.get(p.get('reason'), 'Эффект заранее неизвестен')}\n"
+                      f"Задание: {show(p.get('task_id', '—'))}\n"
+                      f"Цель (от агента): {show(p.get('goal', '—'))}\n"
+                      f"Текущая страница: {show(p.get('page') or '—')}\n"
+                      f"Элемент: {show(p.get('target') or '—')}\n"
+                      f"Назначение: {show(p.get('destination') or '—')}\n")
+            if p.get("method"):
+                detail += f"Метод: {show(p['method'])}\n"
+            if p.get("option") is not None:
+                detail += f"Выбор: {show(p['option'])}\n"
+            if value is not None:
+                detail += f"Слот: {show(p.get('slot_ref', '—'))}\nЗначение: {show(value)}\n"
+            detail += f"До истечения: {p.get('seconds', 0)} с."
+        else:
+            detail = "Нет выбранного запроса. При появлении нового запроса выберите действие и примите решение."
+        self.approval_detail.configure(state="normal")
+        position = self.approval_detail.yview()[0]
+        self.approval_detail.delete("1.0", "end")
+        self.approval_detail.insert("1.0", detail)
+        self.approval_detail.yview_moveto(position)
+        self.approval_detail.configure(state="disabled")
+        self._approval_buttons()
+
+    def _update_approvals(self, result):
+        items = result.get("pending", [])
+        self._update_live(result.get("chains", []))
+        if not isinstance(items, list):
+            return
+        selected = self.selected_approval.get("id") if self.selected_approval else None
+        old_ids = [p["id"] for p in self.pending_approvals]
+        new_ids = [p["id"] for p in items]
+        new = set(new_ids) - self.approval_seen
+        self.approval_seen.update(new_ids)
+        self.pending_approvals = items
+        self.approval_message.set(f"Ожидают решения: {len(items)} · Запомнено правил: {result.get('remembered', 0)}")
+        self.notebook.tab(self.permissions, text=f"Разрешения ({len(items)})" if items else "Разрешения")
+        if new_ids != old_ids:
+            self.approval_list.delete(0, "end")
+            for p in items:
+                self.approval_list.insert("end", f"{p.get('operation', '—')} · {p.get('task_id', '—')}")
+            if selected in new_ids:
+                self.approval_list.selection_set(new_ids.index(selected))
+            elif selected is None and len(items) == 1 and new:
+                self.approval_list.selection_set(0)
+            if new:
+                self.notebook.select(self.permissions)
+        self._select_approval()
+
+    def _poll_approvals(self):
+        while True:
+            try:
+                directory, result, error, decision = self.approval_events.get_nowait()
+            except queue.Empty:
+                break
+            if decision:
+                self.approval_sending = False
+            else:
+                self.approval_polling = False
+            if directory != self.directory or not self.ready:
+                continue
+            if error:
+                self.approval_message.set(error)
+                self.selected_approval = None
+                self.approval_list.selection_clear(0, "end")
+                self._render_approval()
+            elif decision:
+                self.message.set("Решение принято runtime." if result.get("accepted") else
+                                 "Запрос уже закрыт или решение недоступно.")
+                self.selected_approval = None
+                self.approval_list.selection_clear(0, "end")
+                self._render_approval()
+            elif not self.approval_sending:
+                self._update_approvals(result)
+        if self.ready and self.operator_key and not self.approval_polling and not self.approval_sending:
+            self.approval_polling = True
+            self._operator_async("operator_status")
+        if not self.ready:
+            self.approval_message.set("Сервис остановлен.")
+            if self.pending_approvals:
+                self._update_approvals({"pending": [], "remembered": 0})
+        self._approval_buttons()
+        self.root.after(500, self._poll_approvals)
+
+    def _operator_async(self, operation, **fields):
+        directory, key = self.directory, self.operator_key
+        def run():
+            try:
+                result, error = core.operator_request(directory, key, operation, **fields), None
+            except core.WorkbenchError as exc:
+                result, error = None, str(exc)
+            except Exception:
+                result, error = None, "Канал подтверждений недоступен."
+            self.approval_events.put((directory, result, error, operation != "operator_status"))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _decide_approval(self, decision):
+        p = self.selected_approval
+        if not self.ready or self.approval_sending or p is None or (decision == "always" and not p.get("can_remember")):
+            return
+        self.approval_sending = True
+        self._approval_buttons()
+        self._operator_async("operator_decide", id=p["id"], decision=decision)
+
+    def _clear_approvals(self):
+        if not self.ready or self.approval_sending:
+            return
+        if messagebox.askyesno("Сброс разрешений", "Забыть запомненные действия и отозвать ожидающие подтверждения? "
+                               "Выбранный при запуске автоматический режим останется активен."):
+            self.approval_sending = True
+            self._approval_buttons()
+            self._operator_async("operator_clear")
+
+    def _history_page(self):
+        ttk.Label(self.history, text="Активные цепочки").pack(anchor="w")
+        self.live_list = tk.Listbox(self.history, height=4, font=("Segoe UI", 10), relief="flat")
+        self.live_list.pack(fill="x", pady=(4, 12))
+        row = ttk.Frame(self.history)
+        row.pack(fill="x")
+        ttk.Label(row, text="Последние результаты (до 40)").pack(side="left")
+        ttk.Button(row, text="Обновить", command=self.refresh_history).pack(side="right")
+        self.history_list = ttk.Treeview(self.history, columns=("status", "reason", "checks"), show="tree headings", height=11)
+        for column, title, width in (("#0", "Задание", 230), ("status", "Статус", 100),
+                                     ("reason", "Причина", 205), ("checks", "Проверки", 80)):
+            self.history_list.heading(column, text=title)
+            self.history_list.column(column, width=width)
+        self.history_list.pack(fill="both", expand=True, pady=8)
+        ttk.Button(self.history, text="Открыть папку результата", command=self._open_history).pack(anchor="e")
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _: self.refresh_history()
+                           if self.notebook.select() == str(self.history) else None)
+        self.refresh_history()
+
+    def _update_live(self, chains):
+        self.live_list.delete(0, "end")
+        for chain in chains:
+            if chain.get("running"):
+                activity = chain.get("activity") or {}
+                self.live_list.insert("end", f"{chain.get('task_id')} · {activity.get('kind') or 'запуск'} "
+                                      f"{activity.get('operation') or activity.get('action') or ''}")
+            elif chain.get("session_open"):
+                self.live_list.insert("end", f"{chain.get('task_id')} · ожидание продолжения")
+
+    def refresh_history(self):
+        self.history_rows = core.session_history(self.data / "sessions")
+        self.history_list.delete(*self.history_list.get_children())
+        for i, row in enumerate(self.history_rows):
+            self.history_list.insert("", "end", iid=str(i), text=row["task_id"],
+                                     values=(row["attempt_status"], row["stop_reason"], f"{row['checks']}/{row['total']}"))
+
+    def _open_history(self):
+        selection = self.history_list.selection()
+        if selection:
+            self.open_folder(self.history_rows[int(selection[0])]["directory"])
+
     def settings(self):
         return core.Settings(self.provider.get(), self.model.get(), self.endpoint.get(), self.chrome.get()).validated()
 
@@ -223,6 +467,7 @@ class Workbench:
         live = self.process is not None and self.process.poll() is None
         if not live:
             self.ready = False
+        self.mode_entry.configure(state="disabled" if live or "service" in self.jobs else "readonly")
         setup_busy = "setup" in self.jobs
         service_busy = "service" in self.jobs
         control_busy = "control" in self.jobs
@@ -370,18 +615,27 @@ class Workbench:
             messagebox.showwarning("Запуск", str(error))
             return
         selected = self.checked_tab if attach else None
+        mode = "basic" if self.approval_mode.get() == "Основные автоматически" else "ask"
+        mode_notice = ("Основные автоматически: обычные ссылки и поля поиска без вопроса; "
+                       "GET и скрипты сайта могут изменить данные. Формы и неизвестные операции спрашиваются."
+                       if mode == "basic" else "Спрашивать: подтверждение перед действиями, кроме прокрутки и ожидания.")
         if attach and not messagebox.askyesno("Подключение", f"Сайт: {selected[1]}\nПровайдер: {settings.provider}\n"
                                                f"Разрешения на час: {', '.join(sorted(selected[0].grant.permissions))}\n"
+                                               f"Режим: {mode_notice}\n"
                                                "Клики и ввод могут изменить данные на сайте. LLM-handoff отключён. "
+                                               "Выгрузки направляются в папку сессии, при отсоединении восстанавливается стандартная политика Chrome. "
                                                "Не взаимодействуйте с вкладкой до остановки сервиса. Подключить?"):
             return
-        if not attach and not messagebox.askyesno("Запуск", f"Разрешить передачу наблюдений новой управляемой сессии провайдеру {settings.provider}?"):
+        if not attach and not messagebox.askyesno("Запуск", f"Разрешить передачу наблюдений новой управляемой сессии провайдеру {settings.provider}?\n{mode_notice}"):
             return
         self.consent.set(False)   # consent applies to this start, never saved
         self.checked_tab = None
         self.last_result = None
         self.directory = self.data / "sessions" / uuid4().hex
         directory = self.directory
+        operator_key = secrets.token_hex(32)
+        self.operator_key = operator_key
+        self.approval_seen.clear()
         def run():
             attachment = None
             if attach:
@@ -389,10 +643,10 @@ class Workbench:
                 previous, previous_origin = selected
                 if (attachment.endpoint, attachment.target_id, origin, attachment.grant.browser_ws) != (previous.endpoint, previous.target_id, previous_origin, previous.grant.browser_ws):
                     raise core.WorkbenchError("Вкладка изменилась после проверки. Проверьте её и подтвердите снова.")
-            args = core.service_args(settings, directory, attachment=attachment, ledger=self.data / "requests.sqlite3")
+            args = core.service_args(settings, directory, attachment=attachment, ledger=self.data / "requests.sqlite3", approval_mode=mode)
             directory.mkdir(parents=True)
             from reflexmesh.runtime.windows_job import SupervisedProcess
-            self.process = SupervisedProcess.launch(args, env=core.child_env(key),
+            self.process = SupervisedProcess.launch(args, operator_key=operator_key, env=core.child_env(key),
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=directory,
                                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             core.wait_service(self.process, directory)
@@ -414,7 +668,7 @@ class Workbench:
     def copy_agent(self):
         path = self.directory / "service.addr"
         stem = f'& "{core.console_python()}" -I -m reflexmesh browser'
-        text = f"ReflexMesh browser-task/0.1. Use the same Windows account.\n{stem} status --socket \"{path}\"\n{stem} submit --socket \"{path}\" --input task.json\n{stem} resume --socket \"{path}\" --input continuation.json\nUse a unique stable task_id per logical operation. A duplicate is refused even after restart. Attached tasks must use only the operator-approved origin/permissions; external LLM assistance is disabled. Use actual result and continuation token; never retry an uncertain effect."
+        text = f"ReflexMesh browser-task/0.1. Use the same Windows account.\n{stem} status --socket \"{path}\"\n{stem} submit --socket \"{path}\" --input task.json\n{stem} resume --socket \"{path}\" --input continuation.json\nSet a realistic bounded wall_seconds including operator review time (each prompt expires within 120s). Use a unique stable task_id per logical operation. A duplicate is refused even after restart. Attached tasks must use only the operator-approved origin/permissions; external LLM assistance is disabled. Operator approvals are shown only in Workbench; wait for the operator. Use actual result and continuation token; never retry an uncertain effect."
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.message.set("Команды для локального агента скопированы. Ключ в них не включён.")
@@ -439,6 +693,7 @@ class Workbench:
             return "Сервис остановлен. Выделенный браузер оператора сохраняется."
         def done(result):
             self.ready = False
+            self.operator_key = None
             self.message.set(result)
             if closing:
                 self.root.after(0, self.root.destroy)
@@ -487,6 +742,7 @@ class Workbench:
                                     f"Критериев pass: {sum(r.get('status') == 'pass' for r in result.get('verification', []))}. "
                                     "При incomplete / unknown проверьте фактический результат, не повторяйте действие вслепую.")
         self.message.set("Ответ получен. Артефакты остаются в локальной папке.")
+        self.refresh_history()
 
     def resume(self):
         result = self.last_result or {}

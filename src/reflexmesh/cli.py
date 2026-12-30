@@ -118,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     bserve.add_argument("--attach-browser-ws", help="browser identity from the operator's discovery")
     bserve.add_argument("--attach-grant-seconds", type=float, default=3600, help="grant lifetime, at most one hour")
     bserve.add_argument("--request-ledger", metavar="FILE", help="durable task admission ledger; default state-dir/requests.sqlite3")
+    bserve.add_argument("--approval-mode", choices=("ask", "basic"), help="operator approvals; requires supervised Workbench bootstrap")
     bserve.add_argument("--wait-supervisor", action="store_true", help=argparse.SUPPRESS)
     for name, text in (("submit", "send a browser-task/0.1 to a running service"),
                        ("resume", "send a continuation (token, parent_attempt_id, operation, mode, ...)"),

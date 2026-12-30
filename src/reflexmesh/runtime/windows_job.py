@@ -86,13 +86,18 @@ class SupervisedProcess:
         self.process, self.job = process, job
 
     @classmethod
-    def launch(cls, args, **kwargs):
+    def launch(cls, args, *, operator_key=None, **kwargs):
         job = WindowsJob()
         process = None
         try:
             process = subprocess.Popen([*args, "--wait-supervisor"], stdin=subprocess.PIPE, **kwargs)
             job.assign(process.pid)
-            process.stdin.write(b"start\n")
+            # Separate operator credential travels only through the inherited bootstrap pipe.
+            if operator_key is not None:
+                if type(operator_key) is not str or len(operator_key) != 64:
+                    raise ValueError("invalid operator credential")
+                bytes.fromhex(operator_key)
+            process.stdin.write(b"start\n" + (operator_key.encode("ascii") + b"\n" if operator_key else b""))
             process.stdin.flush()
             process.stdin.close()
             return cls(process, job)

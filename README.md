@@ -60,8 +60,12 @@ See [build and device acceptance](docs/guides/windows-workbench.md); an
 installer candidate is not a passed Windows or live-site acceptance.
 
 The M3 safety candidate adds bounded attached-session authority, persistent
-duplicate-admission refusal and a Windows service Job Object. Native Windows
-acceptance remains pending; no parallel autonomous Browser Use engine.
+duplicate-admission refusal and a Windows service Job Object. Workbench
+adds operator ask/basic modes, one-use and precise session-local remembered
+permissions, pending approvals and attempt history. Ordinary links/search
+are not a proof of harmlessness; forms/unknown effects require individual
+approval. Native Windows acceptance remains pending; no parallel autonomous
+Browser Use engine.
 
 ## In plain words
 

@@ -84,9 +84,22 @@ def _run_download_dir(run_dir: Path):
         if cleanup.get("browser_owned") is not False or cleanup.get("status") != "detached":
             raise DownloadEvidenceError("not_detached")
         folder = Path(recorded)
-        # Only the private direct child created by this one-shot run; never read
-        # a path from another attempt, a service lease, or an arbitrary result.
-        if (not folder.is_absolute() or folder.parent != root or
+        # A detached service attempt may point only to its own chain's direct
+        # child. One-shot results retain their stricter attempt-local rule.
+        parent = root
+        if cleanup.get("download_scope") == "chain":
+            chain = result.get("chain_id")
+            session = cleanup.get("download_session_id")
+            if (type(chain) is not str or not re.fullmatch(r"[a-fA-F0-9]{32}", chain) or
+                    cleanup.get("download_chain_id") != chain or type(session) is not str or
+                    not re.fullmatch(r"[a-fA-F0-9]{32}", session) or result.get("session_id") != session or
+                    root.parent.name != f"chain-{chain}" or not re.fullmatch(r"attempt-[1-9][0-9]*", root.name)):
+                raise DownloadEvidenceError("download_dir_outside_run")
+            parent = root.parent
+            _regular(parent, directory=True)
+        elif cleanup.get("download_scope") is not None:
+            raise DownloadEvidenceError("download_dir_outside_run")
+        if (not folder.is_absolute() or folder.parent != parent or
                 not folder.name.startswith("downloads-") or folder.name == "downloads-"):
             raise DownloadEvidenceError("download_dir_outside_run")
         _regular(folder, directory=True)
@@ -167,6 +180,8 @@ def inspect_download(run_dir: Path, filename: str, *, sha256: str | None = None,
                                     "pass" if actual_sha == sha256.lower() else "fail")
                                 return {"schema_version": "browser-download-observation/0.1",
                                         "attempt_id": result["attempt_id"],
+                                        **({"chain_id": result["chain_id"], "download_scope": "chain"}
+                                           if result["cleanup"].get("download_scope") == "chain" else {}),
                                         "attempt_status": result.get("attempt_status"),
                                         "file_status": "observed_stable", "file": filename,
                                         "size_bytes": size, "sha256": actual_sha,

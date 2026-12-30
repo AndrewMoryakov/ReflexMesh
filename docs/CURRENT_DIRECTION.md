@@ -74,11 +74,14 @@ runtime; `feat/windows-agent` заморожена как источник на�
 сценарии тестирования), автономный Browser Use Agent не переносится. Пакет:
 неизменяемый операторский grant для attached service, журнал допуска по
 task_id, барьер остановки, Job Object для принадлежащего Workbench сервиса.
-Следующий gate — native Windows/installed acceptance и независимая проверка.
-Одноразовое подтверждение конкретного изменяющего действия, управление
-фоновыми действиями Browser Use, проверка документов после handoff и безопасные
-обновления установщика остаются открыты. До их проверки — только синтетический
-стенд, не авторизованные госпорталы.
+Следующий кандидат M3 (2026-12-30): operator approvals ask/basic, once/always
+с точным scope и сроком, защита от auto-confirm Browser Use, восстановление
+default download policy и проверка WebSocket detach, chain-scoped downloads,
+Workbench вкладки «Разрешения» и «История». [ADR-0004](architecture/ADR-0004-session-authority-and-admission.md).
+Следующий gate — native Windows/installed acceptance, в том числе отказ без
+POST, однократная запись, отсутствие auto-OK, attach/export и ручная UX-проверка.
+Безопасное обновление установщика и настоящий портал остаются открытыми.
+До локальной приёмки — только синтетический стенд, не реальные госпорталы.
 
 | Milestone V0.6 | Прикладной результат |
 |---|---|

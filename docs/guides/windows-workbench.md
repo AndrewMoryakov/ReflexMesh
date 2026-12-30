@@ -42,7 +42,30 @@ access; experimental Laya requires its already running local server.
    a handoff with the remaining budget. The UI is not a natural-language
    planner, and does not invent verification criteria. The local agent can
    also use the existing LLM assistance protocol for owned sessions only; the attached service refuses external LLM assistance. It is not an embedded chat agent. See [browser guide](V0.6-browser-run.md#continuing-after-a-handoff).
-6. Inspect results in the local data folder. Attached sessions never claim
+6. Choose **Спрашивать** (default) or **Основные автоматически** at start.
+   The first mode asks about actions except observation/scroll/wait. The
+   second also allows structurally ordinary same-site links and non-secret
+   search fields. These classes are bounded but not a proof of harmlessness:
+   links can invoke scripts and GET can change server state.
+   In **Разрешения**, inspect task/goal, actual operation, page, element,
+   destination and value (secrets masked). Choose **Разрешить один раз**,
+   **Всегда в этой сессии** when available, or **Отклонить**. Remembered
+   permission is exact to the browser or chain, page, document, element,
+   operation and data; for input/select also the visible context. It expires
+   with the service/grant, and reloaded/changed elements may require another
+   decision. **Забыть правила** revokes pending permits and remembered rules,
+   not the selected startup mode. Form submissions, unknown buttons,
+   secrets, history/other-tab and initial/verifier navigation require an
+   individual decision; no universal trust-all.
+   Prompts expire in at most 120 seconds within the task's existing wall
+   budget; ask the caller to reserve realistic review time. Denial prevents
+   this dispatch, not previous external effects. Stop the service before
+   handling native JS confirm manually; the runtime no longer auto-accepts.
+   The agent sees only the pending count and cannot use its IPC credential
+   to approve; this is not protection against arbitrary same-user code.
+7. **История** shows active chains and local final result metadata; results
+   of externally submitted tasks can be refreshed without re-running them.
+   Inspect results in the local data folder. Attached sessions never claim
    `completed` merely because a file was downloaded. Check document identity,
    contents and signature separately. Do not retry an uncertain operation.
 
@@ -50,7 +73,14 @@ Cloud providers can receive private visible text or already-filled fields
 from a page. Authorization is explicit per attached service start; this
 is not automatic PII redaction. Successful fixture checks are necessary,
 not sufficient for a real government-portal pilot. Runtime ownership,
-foreign-origin prevention at the network level, per-action operator approvals, and a real Windows/portal gate remain open. Duplicate logical tasks are refused by a durable admission ledger before execution; it does not prove external effects.
+foreign-origin prevention at the network level, the live approval/driver
+and real Windows/portal gates remain open. The approval broker is a Workbench
+feature; direct legacy CLI/embedding without it uses task-grant semantics only.
+Attached downloads are redirected to a private per-chain directory (one-shot
+runs retain their attempt directory). Detach restores Chromium default
+download behavior, not an arbitrary previous CDP override. The existing
+`inspect-download` checks a final detached attempt's own chain/download folder;
+it never proves document identity or which external operation created a file. Duplicate logical tasks are refused by a durable admission ledger before execution; it does not prove external effects.
 
 Data: `%LOCALAPPDATA%\ReflexMesh\data`. The shared `requests.sqlite3` stores
 operation IDs and chain IDs, not page content or API keys. Use a unique stable
@@ -117,7 +147,7 @@ real cloud use, and real portal use are separate evidence.
 | Install on Windows with no separately installed Python/Git/dependencies | Clean-machine install + launch of the actual EXE; workflow smoke alone is not a clean machine |
 | GUI setup | Real Windows GUI launch, key protection, settings restart; explicit provider check |
 | Existing runtime reuse | Workbench argv/client tests; installed CLI/named-pipe service integration |
-| Attach and export | 1 verified demo + installed service smoke + 2 attach tests × 3 with no skips |
+| Attach and export | Verified demo + installed service deny/once smoke + dialog no-auto-OK probe + 2 attach tests × 3 with no skips (export explicitly approved) |
 | Actual Jev | Separate model demo result with model request evidence |
 | Real gov account | Separate limited pilot after local gate and operator privacy review |
 

@@ -262,11 +262,14 @@ def launch_browser(chrome: str, profile: Path):
     return True
 
 
-def service_args(settings: Settings, directory: Path, *, attachment=None, ledger=None):
+def service_args(settings: Settings, directory: Path, *, attachment=None, ledger=None, approval_mode="ask"):
     settings.validated()
     args = [str(console_python()), "-I", "-m", "reflexmesh", "browser", "serve",
             "--socket", str(directory / "service.addr"), "--state-dir", str(directory)]
     args += settings.provider_args()
+    if approval_mode not in ("ask", "basic"):
+        raise WorkbenchError("Неизвестный режим разрешений.")
+    args += ["--approval-mode", approval_mode]
     if ledger is not None:
         args += ["--request-ledger", str(ledger)]
     if attachment:
@@ -304,6 +307,47 @@ def cli_request(directory: Path, operation: str, *, raw=None, chain_id=None, tim
         raise WorkbenchError("Нет подтверждённого ответа runtime. Не повторяйте действие вслепую.") from None
 
 
+def operator_request(directory: Path, key: str, operation: str, **fields):
+    """No CLI process, files or environment contain the private operator credential."""
+    from reflexmesh.runtime.browser_service import call
+
+    if operation not in ("operator_status", "operator_decide", "operator_clear"):
+        raise WorkbenchError("Недопустимый запрос оператора.")
+    try:
+        result = call(directory / "service.addr", {"op": operation, "operator_key": key, **fields}, timeout=3)
+        if type(result) is not dict or "error" in result:
+            raise ValueError()
+        return result
+    except (OSError, EOFError, ValueError):
+        raise WorkbenchError("Канал подтверждений недоступен. Действия не подтверждайте повторно вслепую.") from None
+
+
+def session_history(sessions: Path, limit=40):
+    """Metadata only; never render stored slot values, outputs or continuation tokens."""
+    rows = []
+    try:
+        # Sort by attempt directory mtime. The preview stores all service runs below this root.
+        paths = sorted(sessions.glob("*/chain-*/attempt-*/result.json"),
+                       key=lambda p: p.stat().st_mtime_ns, reverse=True)[:limit]
+    except OSError:
+        return rows
+    for path in paths:
+        try:
+            if path.stat().st_size > 16 * 1024 * 1024:
+                continue
+            result = json.loads(path.read_text(encoding="utf-8"))
+            if result.get("schema_version") != "browser-result/0.1":
+                continue
+            verification = result.get("verification") or []
+            rows.append({"task_id": result["task_id"], "attempt_status": result["attempt_status"],
+                         "stop_reason": result["stop_reason"], "directory": path.parent,
+                         "checks": sum(row.get("status") == "pass" for row in verification),
+                         "total": len(verification)})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return rows
+
+
 def task_preview(path: Path):
     with path.open("rb") as stream:
         raw = stream.read(MAX_INPUT_BYTES + 1)
@@ -329,7 +373,7 @@ def run_checks(bundle: Path, chrome: str, *, repeat=3):
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_bytes(proc.stdout + b"\n" + proc.stderr)
         raise WorkbenchError("Проверка не прошла (пропуски тоже считаются ошибкой). См. acceptance.log.")
-    return "Пройдено: локальный сценарий, сервис и 6 проверок подключения/выгрузки." if repeat == 3 else "Локальные проверки пройдены."
+    return "Пройдено: локальные сценарии, подтверждения, сервис и 6 проверок подключения/выгрузки." if repeat == 3 else "Локальные проверки пройдены."
 
 
 def wait_service(process, directory: Path):

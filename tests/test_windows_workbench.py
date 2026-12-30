@@ -87,6 +87,28 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIn("--headed", fresh)
         self.assertNotIn("--attach-cdp", fresh)
 
+    def test_approval_mode_is_explicit_and_never_a_saved_setting(self):
+        default = core.service_args(self.settings, self.root)
+        self.assertEqual(default[default.index("--approval-mode") + 1], "ask")
+        basic = core.service_args(self.settings, self.root, approval_mode="basic")
+        self.assertEqual(basic[basic.index("--approval-mode") + 1], "basic")
+        with self.assertRaises(core.WorkbenchError):
+            core.service_args(self.settings, self.root, approval_mode="trust_all")
+
+    def test_history_only_returns_result_metadata(self):
+        path = self.root / "sessions" / "session" / "chain-test" / "attempt-1"
+        path.mkdir(parents=True)
+        (path / "result.json").write_text(json.dumps({
+            "schema_version": "browser-result/0.1", "task_id": "test", "attempt_status": "incomplete",
+            "stop_reason": "verification_unknown", "verification": [{"status": "pass"}, {"status": "unknown"}],
+            "outputs": [{"value": "private text"}], "handoff": {"continuation": {"token": "private token"}}
+        }), encoding="utf-8")
+        rows = core.session_history(self.root / "sessions")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["checks"], 1)
+        self.assertEqual(rows[0]["total"], 2)
+        self.assertNotIn("private", str(rows))
+
     def test_tab_selection_refuses_multiple_pages_and_non_http(self):
         ws = "ws://127.0.0.1:9222/devtools/browser/abcd-ef"
         valid = {"type": "page", "id": "a" * 32, "url": "https://example.test/secret?token=hidden"}
