@@ -30,13 +30,16 @@ jobs:
       - name: Install and verify actual candidate
         shell: pwsh
         run: |
-          $setup = Get-ChildItem dist\ReflexMesh-Setup-*-x64.exe | Select-Object -First 1
-          if (-not $setup) { throw 'Setup missing' }
-          & packaging/windows/verify-installed.ps1 -Installer $setup.FullName
+          $setups = @(Get-ChildItem dist\windows-*\ReflexMesh-Setup-*-x64.exe)
+          if ($setups.Count -ne 1) { throw 'Expected exactly one newly built setup' }
+          $commit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve build commit' }
+          & packaging/windows/verify-installed.ps1 -Installer $setups[0].FullName -ExpectedCommit $commit
       - uses: actions/upload-artifact@v4
         with:
           name: ReflexMesh-Windows-x64
           path: |
-            dist/ReflexMesh-Setup-*-x64.exe
-            dist/ReflexMesh-Setup-*-x64.exe.sha256
+            dist/windows-*/ReflexMesh-Setup-*-x64.exe
+            dist/windows-*/ReflexMesh-Setup-*-x64.exe.sha256
+            dist/windows-*/ReflexMesh-Setup-*-x64.exe.acceptance.json
           if-no-files-found: error

@@ -13,6 +13,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -81,9 +82,20 @@ def iscc_path(explicit):
     raise RuntimeError("Install Inno Setup 6 on the BUILD machine first.")
 
 
+def create_output_directory(parent: Path, explicit: Path | None = None) -> Path:
+    """Reserve a new build folder; never overwrite a previous candidate."""
+    if explicit is not None:
+        output = explicit.resolve()
+        output.mkdir(parents=True, exist_ok=False)
+        return output
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="windows-", dir=parent))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iscc", help="Path to ISCC.exe on the build machine")
+    parser.add_argument("--output-dir", type=Path, help="New (not existing) build output directory")
     parser.add_argument("--without-bundled-browser", action="store_true", help="Smaller package, requires installed Chrome/Edge")
     args = parser.parse_args()
     if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64") or sys.maxsize < 2**32 or sys.version_info[:2] != (3, 13):
@@ -94,11 +106,10 @@ def main():
     if run("git", "status", "--porcelain", capture=True).stdout.strip():
         raise SystemExit("Build from a clean Git checkout for traceable provenance.")
     commit = run("git", "rev-parse", "HEAD", capture=True).stdout.strip()
-    # Do not destroy an existing candidate; use a new directory per run.
-    import tempfile
-    output = ROOT / "dist"
-    output.mkdir(exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix="windows-stage-", dir=output))
+    # Independent destination for both the staged runtime and compiled EXE.
+    output = create_output_directory(ROOT / "dist", args.output_dir)
+    stage = output / "stage"
+    stage.mkdir()
     runtime(Path(sys.base_prefix), stage / "python")
     py = stage / "python" / "python.exe"
     env = env_for_build()

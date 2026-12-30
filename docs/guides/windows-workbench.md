@@ -130,8 +130,25 @@ compiles the offline installer. The dependency resolver chooses transitive
 versions at build time; they are recorded in the manifest, not yet in a
 rebuild lock. Upstream distribution license files travel with the packages.
 The build script refuses a dirty checkout or non-Windows/non-x64 runtime.
-Output: `dist/ReflexMesh-Setup-<commit>-x64.exe` and `.exe.sha256`. The
-smaller developer option `--without-bundled-browser` needs installed Chrome/Edge.
+Each build gets a new `dist/windows-*/` directory (or an explicit, not-yet-existing
+`--output-dir`). It contains `ReflexMesh-Setup-<commit>-x64.exe`, `.exe.sha256`
+and the staged runtime; distribute only the installer and its metadata. A
+repeat build cannot overwrite a previous candidate. After successful installed
+acceptance, including uninstall, `verify-installed.ps1` writes
+`.exe.acceptance.json` beside the exact EXE: full source commit, installer
+SHA256 and size, check names, attachment repetition count and completion time.
+It checks the SHA256 sidecar, installed manifest and the EXE hash again before
+recording success. This is a local evidence receipt, not a signed attestation.
+A build without a receipt is unaccepted; the receipt does not prove a real
+model call, general site safety or a clean machine install. Keep the three
+files together. To run acceptance separately against a candidate, set `$setup`
+to its absolute EXE path in the matching source checkout and use:
+
+```powershell
+& packaging/windows/verify-installed.ps1 -Installer $setup -ExpectedCommit (git rev-parse HEAD)
+```
+
+The smaller developer option `--without-bundled-browser` needs installed Chrome/Edge.
 
 The Windows preview workflow builds the full bundle, installs the resulting
 EXE into a fresh path, checks the installed CLI, GUI, DPAPI, runs the

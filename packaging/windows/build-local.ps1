@@ -2,6 +2,9 @@
 # -InstallBuildTools permits installing missing build-host tools through winget.
 param([switch]$InstallBuildTools, [switch]$SkipInstalledAcceptance)
 $ErrorActionPreference = 'Stop'
+if (-not $SkipInstalledAcceptance -and (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ReflexMesh.Workbench_is1')) {
+    throw 'ReflexMesh is already installed. Use a clean test Windows account/machine.'
+}
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Set-Location $repo
 function Find-Python {
@@ -45,14 +48,17 @@ if (-not $compiler) {
     $compiler = Find-Inno
 }
 if (-not $python -or -not $compiler) { throw 'Build tools were not found in this shell. Reopen PowerShell and retry.' }
-& $python (Join-Path $PSScriptRoot 'build.py') --iscc $compiler
+$commit = (& git rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[a-f0-9]{40}$') { throw 'Cannot resolve build commit' }
+$short = $commit.Substring(0, 12)
+$output = Join-Path $repo ('dist\windows-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
+& $python (Join-Path $PSScriptRoot 'build.py') --iscc $compiler --output-dir $output
 if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
-$commit = (& git rev-parse --short=12 HEAD).Trim()
-if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve build commit' }
-$installer = Join-Path $repo "dist\ReflexMesh-Setup-$commit-x64.exe"
+$installer = Join-Path $output "ReflexMesh-Setup-$short-x64.exe"
 if (-not (Test-Path $installer)) { throw 'Installer not found' }
 if (-not $SkipInstalledAcceptance) {
-    & (Join-Path $PSScriptRoot 'verify-installed.ps1') -Installer $installer
+    & (Join-Path $PSScriptRoot 'verify-installed.ps1') -Installer $installer -ExpectedCommit $commit
+    Write-Host "Acceptance: $installer.acceptance.json"
 } else {
     Write-Warning 'Installed acceptance skipped. Do not treat this installer as verified.'
 }
