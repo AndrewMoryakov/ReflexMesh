@@ -199,7 +199,7 @@ class BrowserCore:
 
     def __init__(self, *, chrome: str | None, provider_factory, action_provider: str, out_dir: Path | None = None,
                  sandbox: bool = True, headless: bool = True, checks: dict | None = None,
-                 lease_seconds: float = LEASE_SECONDS, final_probe=None, format_retries: int = 0, attachment=None):
+                 lease_seconds: float = LEASE_SECONDS, final_probe=None, format_retries: int = 0, attachment=None, ledger=None):
         self.attachment = attachment
         self.chrome, self.provider_factory, self.action_provider = chrome, provider_factory, action_provider
         self.format_retries = format_retries
@@ -210,6 +210,11 @@ class BrowserCore:
         self.lease_seconds = lease_seconds
         self.chains: dict[str, TaskChain] = {}
         self.running: dict[str, object] = {}
+        self.ledger = ledger
+        self._admission_lock = threading.RLock()
+        self._stopping = False
+        self._admitted = {}
+
 
     def _run(self, chain: TaskChain, task: BrowserTask, provider: str):
         from reflexmesh.runtime.browser_run import BrowserRun
@@ -224,18 +229,60 @@ class BrowserCore:
         return run
 
     def execute(self, task: BrowserTask) -> dict:
-        chain = TaskChain(task, self.out_dir, self.lease_seconds)
-        self.chains[chain.chain_id] = chain
-        return self._attempt(chain, task)
+        with self._admission_lock:
+            if self._stopping:
+                return _error("service_stopping")
+            if self.attachment is not None:
+                if self.attachment.grant is None:
+                    return _error("session_grant_required")
+                problem = self.attachment.grant.check(task)
+                if problem:
+                    return _error(problem)
+            chain = TaskChain(task, self.out_dir, self.lease_seconds)
+            previous = self._admitted.get(task.task_id)
+            if previous is None and self.ledger is not None:
+                try:
+                    previous = self.ledger.claim(task.task_id, task.revision, chain.chain_id)
+                except Exception:
+                    return _error("admission_ledger_unavailable")
+            if previous is not None:
+                return _error("task_already_admitted", **previous)
+            self._admitted[task.task_id] = dict(revision=task.revision, chain_id=chain.chain_id,
+                                                state="admitted_unknown")
+            self.chains[chain.chain_id] = chain
+        result = self._attempt(chain, task)
+        if self.ledger is not None:
+            try:
+                self.ledger.returned(task.task_id, chain.chain_id)
+            except Exception:
+                # The durable admission remains; fail closed on every replay.
+                pass
+        with self._admission_lock:
+            self._admitted[task.task_id]["state"] = "response_recorded"
+        return result
 
     def _attempt(self, chain: TaskChain, task: BrowserTask, restart: bool = False) -> dict:
-        run = self._run(chain, task, self.action_provider)
-        run.restart = restart
-        self.running[chain.chain_id] = run
+        with self._admission_lock:
+            if self._stopping or chain.closed:
+                chain.close()
+                return _error("service_stopping" if self._stopping else "chain_closed")
+            run = self._run(chain, task, self.action_provider)
+            run.restart = restart
+            self.running[chain.chain_id] = run
         try:
             return run.run()
         finally:
-            self.running.pop(chain.chain_id, None)
+            with self._admission_lock:
+                self.running.pop(chain.chain_id, None)
+
+    def stop_admission(self) -> None:
+        with self._admission_lock:
+            self._stopping = True
+            for run in list(self.running.values()):
+                run.cancel()
+            for chain in list(self.chains.values()):
+                if chain.assist is not None:
+                    chain.assist.cancel()
 
     def reserve_assist_call(self, attempt_id: str) -> bool:
         """Metered LLM assistance (section 12): one request of the assisting caller, reserved on the chain's model-call
@@ -256,6 +303,8 @@ class BrowserCore:
         return True
 
     def resume(self, continuation: dict) -> dict:
+        if self._stopping:
+            return _error("service_stopping")
         if type(continuation) is not dict:
             return _error("invalid_continuation")
         chain = next((c for c in self.chains.values() if c.parent() == continuation.get("parent_attempt_id") or
@@ -271,7 +320,8 @@ class BrowserCore:
         if self.attachment is not None:
             if restart:
                 return _error("attachment_restart_unsupported")
-            if mode == "llm" and not self.attachment.allow_model_observations:
+            # A selected decision provider is not consent for an arbitrary assisting caller.
+            if mode == "llm":
                 return _error("attached_model_observations_not_authorized")
         assisting = chain.assist
         if operation in ("step", "return_to_jev", "stop") and assisting is None:
@@ -287,6 +337,10 @@ class BrowserCore:
             reason = accept_revision(chain.task, task)
             if reason:
                 return _error("revision_refused", reason=reason)
+        if self.attachment is not None and self.attachment.grant is not None:
+            problem = self.attachment.grant.check(task)
+            if problem:
+                return _error(problem)
         if operation in ("start", "return_to_jev") and chain.handoffs_used >= chain.root_limits.max_handoffs:
             return _error("handoff_limit")
         if operation == "start" and chain.session is None:
@@ -319,26 +373,34 @@ class BrowserCore:
         if task is not chain.task:
             chain.task = task
         if mode == "llm":
-            run = self._run(chain, task, "llm")
-            run.restart = restart
-            chain.assist = run
+            with self._admission_lock:
+                if self._stopping or chain.closed:
+                    return _error("service_stopping" if self._stopping else "chain_closed")
+                run = self._run(chain, task, "llm")
+                run.restart = restart
+                chain.assist = run
             return run.start_assist()
         return self._attempt(chain, task, restart)
 
     def cancel(self, chain_id: str) -> dict:
-        chain = self.chains.get(chain_id)
-        if chain is None:
-            return {"chain_id": chain_id, "accepted": False, "reason": "unknown_chain"}
-        run = self.running.get(chain_id)
-        if run is not None:
-            run.cancel()
-        assist = chain.assist
-        chain.assist = None
-        if assist is not None:
+        with self._admission_lock:
+            chain = self.chains.get(chain_id)
+            if chain is None:
+                return {"chain_id": chain_id, "accepted": False, "reason": "unknown_chain"}
+            run = self.running.get(chain_id)
+            if run is not None:
+                run.cancel()
+            assist = chain.assist
+            chain.assist = None
+            if assist is not None:
+                assist.cancel()
+            # Serialize chain closure against the next _attempt registration.
+            chain.close()
+        if assist is not None and getattr(assist, "gate", None) is not None:
             assist.assist_abandon("cancel_requested")
-        chain.close()
         return {"chain_id": chain_id, "accepted": True}
 
     def close(self) -> None:
+        self.stop_admission()
         for chain in list(self.chains.values()):
-            chain.close()
+            self.cancel(chain.chain_id)

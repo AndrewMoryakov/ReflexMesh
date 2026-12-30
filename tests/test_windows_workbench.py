@@ -4,13 +4,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from reflexmesh.workbench import core
-from reflexmesh.runtime.browser_attachment import BrowserAttachment
+from reflexmesh.runtime.browser_attachment import BrowserAttachment, SessionGrant
 
 
 class WorkbenchTests(unittest.TestCase):
@@ -66,8 +67,17 @@ class WorkbenchTests(unittest.TestCase):
         att = BrowserAttachment("http://127.0.0.1:9222", "a" * 32)
         with self.assertRaises(core.WorkbenchError):
             core.service_args(self.settings, self.root, attachment=att)
+        with self.assertRaises(core.WorkbenchError):
+            core.service_args(self.settings, self.root, attachment=BrowserAttachment(att.endpoint, att.target_id, True))
+        grant = SessionGrant(frozenset({"https://example.test"}), frozenset({"click"}),
+                             "ws://127.0.0.1:9222/devtools/browser/abcd", time.monotonic() + 60)
         args = core.service_args(self.settings, self.root,
-                                 attachment=BrowserAttachment(att.endpoint, att.target_id, True))
+                                 attachment=BrowserAttachment(att.endpoint, att.target_id, True, grant),
+                                 ledger=self.root / "requests.sqlite3")
+        self.assertIn("--attach-origin", args)
+        self.assertIn("https://example.test", args)
+        self.assertIn(grant.browser_ws, args)
+        self.assertIn("--request-ledger", args)
         self.assertIn("--allow-attached-model", args)
         self.assertIn(att.target_id, args)
         self.assertNotIn("--chrome", args)

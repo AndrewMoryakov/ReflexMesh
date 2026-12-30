@@ -35,7 +35,8 @@ def run():
                     "--socket", str(directory / "service.addr"), "--state-dir", str(directory),
                     "--action-provider", "script", "--script", str(taskpath / "order-note.script.json"),
                     "--checks", str(checks), "--chrome", chrome]
-            process = subprocess.Popen(args, env=core.child_env(), stdin=subprocess.DEVNULL,
+            from reflexmesh.runtime.windows_job import SupervisedProcess
+            process = SupervisedProcess.launch(args, env=core.child_env(),
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             try:
@@ -44,15 +45,17 @@ def run():
                 assert result.get("attempt_status") == "completed", (result.get("attempt_status"), result.get("stop_reason"))
                 assert all(row["status"] == "pass" for row in result["verification"])
                 assert core.cli_request(directory, "status").get("chains")
+                duplicate = core.cli_request(directory, "submit", raw=json.dumps(task).encode(), timeout=20)
+                assert duplicate["error"]["code"] == "task_already_admitted", duplicate
                 assert site.NOTES == {"125": ["Перезвонить завтра"]}
                 print("Installed session service: verified synthetic task.")
             finally:
                 if process.poll() is None:
                     try:
                         core.cli_request(directory, "shutdown")
-                        process.wait(timeout=20)
+                        assert process.wait(timeout=20) == 0
                     except (core.WorkbenchError, subprocess.TimeoutExpired):
-                        process.terminate()  # only this disposable test service
+                        process.job.close()  # only this disposable test service tree
                         process.wait(timeout=10)
                         raise
     finally:

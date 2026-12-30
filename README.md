@@ -59,6 +59,10 @@ Chromium, with a native setup/configuration window and local session controls.
 See [build and device acceptance](docs/guides/windows-workbench.md); an
 installer candidate is not a passed Windows or live-site acceptance.
 
+The M3 safety candidate adds bounded attached-session authority, persistent
+duplicate-admission refusal and a Windows service Job Object. Native Windows
+acceptance remains pending; no parallel autonomous Browser Use engine.
+
 ## In plain words
 
 ### The problem

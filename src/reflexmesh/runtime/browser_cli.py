@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
 from reflexmesh.contracts.browser import BrowserTask, loads_strict
@@ -85,12 +86,14 @@ def provider_setup(args) -> tuple:
 
 
 def attachment_setup(args):
-    from reflexmesh.runtime.browser_attachment import BrowserAttachment
+    from reflexmesh.runtime.browser_attachment import BrowserAttachment, SessionGrant
 
     endpoint = getattr(args, "attach_cdp", None)
     target = getattr(args, "attach_target", None)
     allow_model = getattr(args, "allow_attached_model", False)
     if endpoint is None and target is None and not allow_model:
+        if any(getattr(args, name, None) for name in ("attach_origin", "attach_permission", "attach_browser_ws")):
+            raise ValidationError("grant requires an attached browser")
         return None
     if endpoint is None or target is None:
         raise ValidationError("--attach-cdp and --attach-target must be used together")
@@ -98,7 +101,16 @@ def attachment_setup(args):
         raise ValidationError("attach mode cannot use browser launch flags")
     if args.action_provider != "script" and not allow_model:
         raise ValidationError("attach with a model requires --allow-attached-model")
-    return BrowserAttachment(endpoint, target, allow_model)
+    attachment = BrowserAttachment(endpoint, target, allow_model)
+    if getattr(args, "browser_command", None) == "serve":
+        origins = frozenset(args.attach_origin)
+        permissions = frozenset(args.attach_permission)
+        lifetime = args.attach_grant_seconds
+        if not origins or not args.attach_browser_ws or not 0 < lifetime <= 3600:
+            raise ValidationError("attached service requires operator origin, browser identity and bounded grant")
+        grant = SessionGrant(origins, permissions, args.attach_browser_ws, time.monotonic() + lifetime)
+        attachment = BrowserAttachment(endpoint, target, allow_model, grant)
+    return attachment
 
 
 def run_browser(args) -> int:
@@ -138,7 +150,11 @@ def serve_browser(args) -> int:
     """`reflexmesh browser serve`: runs until `shutdown`, SIGTERM or SIGINT; owned browsers close, borrowed connections detach."""
     from reflexmesh.runtime.browser_core import BrowserCore
     from reflexmesh.runtime.browser_service import SessionService
+    from reflexmesh.runtime.request_ledger import RequestLedger
 
+    # Workbench releases this barrier only after assigning the process to its Windows Job.
+    if getattr(args, "wait_supervisor", False) and sys.stdin.buffer.readline(16) != b"start\n":
+        return _error("supervisor_unavailable")
     try:
         attachment = attachment_setup(args)
         provider_factory, checks = provider_setup(args)
@@ -154,7 +170,8 @@ def serve_browser(args) -> int:
         return _error("output_unavailable")
     core = BrowserCore(chrome=chrome, provider_factory=provider_factory, action_provider=args.action_provider,
                        out_dir=state, sandbox=sandbox, headless=not getattr(args, "headed", False),
-                       checks=checks, lease_seconds=args.lease_seconds, attachment=attachment)
+                       checks=checks, lease_seconds=args.lease_seconds, attachment=attachment,
+                       ledger=RequestLedger(Path(args.request_ledger) if getattr(args, "request_ledger", None) else state / "requests.sqlite3"))
     service = SessionService(core, args.socket)
     try:
         service.start()
@@ -164,7 +181,7 @@ def serve_browser(args) -> int:
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=service.shutdown, daemon=True).start())
     print(json.dumps({"listening": str(args.socket)}), flush=True)
     service.serve_forever()
-    return 0
+    return 0 if service.shutdown_clean else 4
 
 
 def call_service(args) -> int:

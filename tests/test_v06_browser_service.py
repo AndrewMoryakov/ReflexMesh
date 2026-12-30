@@ -37,6 +37,9 @@ class FakeCore:
         self.calls.append(("cancel", chain_id))
         return {"chain_id": chain_id, "accepted": False}
 
+    def stop_admission(self):
+        pass
+
     def close(self):
         self.closed = True
 

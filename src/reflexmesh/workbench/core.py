@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from reflexmesh.contracts.browser import BrowserTask, MAX_INPUT_BYTES, canonical_origin
-from reflexmesh.runtime.browser_attachment import BrowserAttachment, MAX_DISCOVERY_BYTES
+from reflexmesh.contracts.browser import BrowserTask, MAX_INPUT_BYTES, canonical_origin, PERMISSIONS
+from reflexmesh.runtime.browser_attachment import BrowserAttachment, MAX_DISCOVERY_BYTES, SessionGrant
 from reflexmesh.runtime.runner import RuntimeStop
 
 
@@ -222,7 +222,8 @@ def select_tab(profile: Path, consent: bool):
     if origin is None:
         raise WorkbenchError("Откройте нужную HTTP(S) страницу в выделенном браузере.")
     try:
-        attachment = BrowserAttachment(f"http://127.0.0.1:{port}", pages[0].get("id"), consent)
+        grant = SessionGrant(frozenset({origin}), PERMISSIONS - {"switch_tab"}, expected, time.monotonic() + 3600)
+        attachment = BrowserAttachment(f"http://127.0.0.1:{port}", pages[0].get("id"), consent, grant)
         attachment.resolve({origin}, expected_ws=expected)
     except (ValueError, RuntimeStop):
         raise WorkbenchError("Вкладка изменилась или недоступна. Проверьте её снова.") from None
@@ -261,16 +262,24 @@ def launch_browser(chrome: str, profile: Path):
     return True
 
 
-def service_args(settings: Settings, directory: Path, *, attachment=None):
+def service_args(settings: Settings, directory: Path, *, attachment=None, ledger=None):
     settings.validated()
     args = [str(console_python()), "-I", "-m", "reflexmesh", "browser", "serve",
             "--socket", str(directory / "service.addr"), "--state-dir", str(directory)]
     args += settings.provider_args()
+    if ledger is not None:
+        args += ["--request-ledger", str(ledger)]
     if attachment:
         if not attachment.allow_model_observations:
             raise WorkbenchError("Для передачи наблюдений модели нужно явное согласие.")
+        if attachment.grant is None:
+            raise WorkbenchError("Нужно подтвердить сайт и полномочия сессии.")
         args += ["--attach-cdp", attachment.endpoint, "--attach-target", attachment.target_id,
-                 "--allow-attached-model"]
+                 "--allow-attached-model", "--attach-browser-ws", attachment.grant.browser_ws]
+        for origin in sorted(attachment.grant.origins):
+            args += ["--attach-origin", origin]
+        for permission in sorted(attachment.grant.permissions):
+            args += ["--attach-permission", permission]
     else:
         args += ["--chrome", settings.chrome, "--headed"]
     return args

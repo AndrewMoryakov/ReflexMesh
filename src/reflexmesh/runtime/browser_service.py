@@ -27,6 +27,7 @@ import stat
 import struct
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from reflexmesh.contracts.browser import BrowserTask
@@ -49,26 +50,40 @@ class SessionService:
         self.listener = None                         # Windows: a multiprocessing PipeListener
         self._address: dict | None = None
         self._stopping = threading.Event()
+        self._shutdown_lock = threading.Lock()
+        self._active = threading.Condition(self._shutdown_lock)
+        self._active_calls = 0
+        self.shutdown_clean = True
 
     # ── requests ──
     def handle(self, request: object) -> dict:
         if type(request) is not dict or type(request.get("op")) is not str:
             return _error("invalid_request")
         op = request["op"]
-        if op == "execute":
+        if op in ("execute", "resume"):
+            with self._active:
+                if self._stopping.is_set():
+                    return _error("service_stopping")
+                self._active_calls += 1
             try:
-                task = BrowserTask.from_dict(request.get("task"))
-            except (ValidationError, ValueError, TypeError, AttributeError):
-                return _error("invalid_task")
-            return self.core.execute(task)
-        if op == "resume":
-            return self.core.resume(request.get("continuation"))
+                if op == "execute":
+                    try:
+                        task = BrowserTask.from_dict(request.get("task"))
+                    except (ValidationError, ValueError, TypeError, AttributeError):
+                        return _error("invalid_task")
+                    return self.core.execute(task)
+                return self.core.resume(request.get("continuation"))
+            finally:
+                with self._active:
+                    self._active_calls -= 1
+                    self._active.notify_all()
         if op == "cancel":
             return self.core.cancel(str(request.get("chain_id") or ""))
         if op == "status":
             return self.status()
         if op == "shutdown":
-            threading.Thread(target=self.shutdown, daemon=True).start()
+            if self._begin_shutdown():
+                threading.Thread(target=self._shutdown_transport, daemon=True).start()
             return {"schema_version": SERVICE_SCHEMA, "shutting_down": True}
         return _error("unknown_op")
 
@@ -208,12 +223,19 @@ class SessionService:
         finally:
             conn.close()
 
+    def _begin_shutdown(self) -> bool:
+        with self._shutdown_lock:
+            if self._stopping.is_set():
+                return False
+            self._stopping.set()
+            self.core.stop_admission()
+            return True
+
     def shutdown(self) -> None:
-        if self._stopping.is_set():
-            return
-        self._stopping.set()
-        for chain_id in list(self.core.running):
-            self.core.cancel(chain_id)
+        if self._begin_shutdown():
+            self._shutdown_transport()
+
+    def _shutdown_transport(self) -> None:
         if self.server is not None:
             self.server.shutdown()
         if self.listener is not None:
@@ -223,7 +245,13 @@ class SessionService:
                 pass
 
     def _close(self) -> None:
+        self._begin_shutdown()
         self.core.close()
+        deadline = time.monotonic() + 15
+        with self._active:
+            while self._active_calls and time.monotonic() < deadline:
+                self._active.wait(max(0, deadline - time.monotonic()))
+            self.shutdown_clean = self._active_calls == 0
         if self.server is not None:
             self.server.server_close()
         if self.listener is not None:

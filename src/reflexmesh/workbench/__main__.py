@@ -370,7 +370,10 @@ class Workbench:
             messagebox.showwarning("Запуск", str(error))
             return
         selected = self.checked_tab if attach else None
-        if attach and not messagebox.askyesno("Подключение", f"Сайт: {selected[1]}\nПровайдер: {settings.provider}\nСтраница может содержать персональные данные. Подключить? Не взаимодействуйте с вкладкой до остановки сервиса."):
+        if attach and not messagebox.askyesno("Подключение", f"Сайт: {selected[1]}\nПровайдер: {settings.provider}\n"
+                                               f"Разрешения на час: {', '.join(sorted(selected[0].grant.permissions))}\n"
+                                               "Клики и ввод могут изменить данные на сайте. LLM-handoff отключён. "
+                                               "Не взаимодействуйте с вкладкой до остановки сервиса. Подключить?"):
             return
         if not attach and not messagebox.askyesno("Запуск", f"Разрешить передачу наблюдений новой управляемой сессии провайдеру {settings.provider}?"):
             return
@@ -384,11 +387,12 @@ class Workbench:
             if attach:
                 attachment, origin = core.select_tab(self.profile, True)
                 previous, previous_origin = selected
-                if (attachment.endpoint, attachment.target_id, origin) != (previous.endpoint, previous.target_id, previous_origin):
+                if (attachment.endpoint, attachment.target_id, origin, attachment.grant.browser_ws) != (previous.endpoint, previous.target_id, previous_origin, previous.grant.browser_ws):
                     raise core.WorkbenchError("Вкладка изменилась после проверки. Проверьте её и подтвердите снова.")
-            args = core.service_args(settings, directory, attachment=attachment)
+            args = core.service_args(settings, directory, attachment=attachment, ledger=self.data / "requests.sqlite3")
             directory.mkdir(parents=True)
-            self.process = subprocess.Popen(args, env=core.child_env(key), stdin=subprocess.DEVNULL,
+            from reflexmesh.runtime.windows_job import SupervisedProcess
+            self.process = SupervisedProcess.launch(args, env=core.child_env(key),
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=directory,
                                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             core.wait_service(self.process, directory)
@@ -410,7 +414,7 @@ class Workbench:
     def copy_agent(self):
         path = self.directory / "service.addr"
         stem = f'& "{core.console_python()}" -I -m reflexmesh browser'
-        text = f"ReflexMesh browser-task/0.1. Use the same Windows account.\n{stem} status --socket \"{path}\"\n{stem} submit --socket \"{path}\" --input task.json\n{stem} resume --socket \"{path}\" --input continuation.json\nUse the actual attempt result and continuation token; do not retry an uncertain effect."
+        text = f"ReflexMesh browser-task/0.1. Use the same Windows account.\n{stem} status --socket \"{path}\"\n{stem} submit --socket \"{path}\" --input task.json\n{stem} resume --socket \"{path}\" --input continuation.json\nUse a unique stable task_id per logical operation. A duplicate is refused even after restart. Attached tasks must use only the operator-approved origin/permissions; external LLM assistance is disabled. Use actual result and continuation token; never retry an uncertain effect."
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.message.set("Команды для локального агента скопированы. Ключ в них не включён.")
@@ -428,7 +432,8 @@ class Workbench:
             if response.get("shutting_down") is not True:
                 raise core.WorkbenchError("Сервис не подтвердил остановку.")
             try:
-                process.wait(timeout=20)
+                if process.wait(timeout=20) != 0:
+                    raise core.WorkbenchError("Сервис завершился, но очистка не подтверждена. Проверьте исход задач.")
             except subprocess.TimeoutExpired:
                 raise core.WorkbenchError("Остановка не подтверждена. Не запускайте второй сервис.") from None
             return "Сервис остановлен. Выделенный браузер оператора сохраняется."
@@ -470,7 +475,12 @@ class Workbench:
     def show_result(self, result):
         self.last_result = result
         if "error" in result:
-            self.result_message.set("Runtime: " + str(result["error"].get("code", "unknown")))
+            err = result["error"]
+            if err.get("code") == "task_already_admitted":
+                self.result_message.set(f"Задание уже принималось. Цепочка: {err.get('chain_id', '—')}. "
+                                        "Повтор заблокирован. Проверьте прежний результат в истории сессий.")
+            else:
+                self.result_message.set("Runtime: " + str(err.get("code", "unknown")))
         else:
             status = result.get("attempt_status", result.get("phase", "unknown"))
             self.result_message.set(f"{status} / {result.get('stop_reason', '—')}\n"

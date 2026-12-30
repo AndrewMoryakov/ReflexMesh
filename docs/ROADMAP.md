@@ -156,3 +156,8 @@ LOC-оценки и сроки не заменяют критерии приём
 через локальный SessionService. Локальная приёмка должна исключить пропуски,
 установка и запуск проверяются на конечном EXE. Live RM-A1 и портал остаются
 отдельными gates; модельный режим по умолчанию V0.6 не принят этими изменениями.
+
+M3 safety candidate (2026-12-30): operator-grant scope and replay-admission
+ledger, shutdown fence, Windows Job Object reuse. Windows acceptance and
+specific-action approvals are not yet established; see STATUS. The old
+Windows Agent branch is frozen, not a second product path.

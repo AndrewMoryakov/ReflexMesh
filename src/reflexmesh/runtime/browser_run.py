@@ -737,6 +737,12 @@ class BrowserRun:
 
     def cancel(self) -> None:
         self._cancel.set()
+        gate = getattr(self, "gate", None)
+        if gate is not None:
+            try:
+                gate.stop("cancel_requested")
+            except RuntimeStop:
+                pass  # The gate is unavailable; the watchdog still sees _cancel.
 
     # ── preflight ──
     def _preflight(self) -> str | None:
@@ -814,6 +820,12 @@ class BrowserRun:
         refusal result, or None when the attempt may start."""
         task, chain = self.task, self.chain
         started = self.started = chain.started if chain is not None else time.monotonic()
+        if self._cancel.is_set() or (chain is not None and chain.closed):
+            return self._refusal("cancelled", "cancel_requested", {})
+        if self.attachment is not None and self.attachment.grant is not None:
+            problem = self.attachment.grant.check(task)
+            if problem:
+                return self._refusal("blocked", "policy_denied", {"detail": problem})
         if self.attachment is not None and self.action_provider != "script" and not self.attachment.allow_model_observations:
             return self._refusal("blocked", "policy_denied", {"detail": "attached_model_observations_not_authorized"})
         unsupported = task.criteria_unsupported(frozenset(self.checks))
@@ -860,6 +872,8 @@ class BrowserRun:
         self.registry = SlotRegistry.from_task(view, self.attempt_id)
         self.slot_evidence = SlotEvidence(ctx, view, self.attempt_id, registry=self.registry)
         self.gate = AttemptGate(ctx, view, started, slot_registry=self.registry, slot_sink=self.slot_evidence.sink)
+        if self._cancel.is_set() or (chain is not None and chain.closed):
+            self.gate.stop("cancel_requested")
         self.slot_evidence.bind_dispatch_counter(self.gate.dispatches)
         producer = self.action_provider if self.action_provider in MODEL_PROVIDERS + ("llm",) else "script"
         self.journal = Journal(task, self.attempt_id, self.out_dir / "trace.jsonl" if self.out_dir else None, producer)
@@ -1293,7 +1307,7 @@ class BrowserRun:
             if reason in ("stale_loop", "no_progress", "lease_expired"):
                 return "incomplete", "needs_handoff", reason
             if reason in ("attachment_unavailable", "attachment_scope_changed", "attachment_changed",
-                          "attachment_busy", "attachment_restart_unsupported"):
+                          "attachment_busy", "attachment_restart_unsupported", "session_grant_expired"):
                 return "blocked", reason, None
             if reason in STOP_CODES:
                 return STOP_CODES[reason], reason, None
