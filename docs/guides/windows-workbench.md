@@ -25,7 +25,7 @@ access; experimental Laya requires its already running local server.
    in workbench children. No automatic inference, login or browser startup
    is performed by the installer.
 3. **Проверить установку** runs the existing verified demo, installed session service smoke and the two
-   real-browser attachment tests three times. Any skipped or failed test
+   real-browser attachment tests three times, plus admission and native Windows Job Object gates. Any skipped or failed test
    fails the gate. A pass is bound to the build manifest and selected browser
    executable identity; changing either requires a new pass. The bundled
    Chromium is a fallback; prefer a current installed Chrome/Edge.
@@ -33,7 +33,7 @@ access; experimental Laya requires its already running local server.
    **Открытая сессия** after the local gate: open a dedicated browser, log
    in manually, leave one intended HTTP(S) tab, check it, explicitly consent
    to model observations, then attach. The workbench rechecks target and
-   origin. No copying cookies or reusing an arbitrary normal browser.
+   origin and the browser identity. The attached service grant lasts at most one hour, with the displayed origin and permitted operations; task scope can only narrow it. No copying cookies or reusing an arbitrary normal browser.
    Do not interact with the tab while the service controls it.
 5. Copy local agent commands. The agent runs as the same Windows account
    and submits existing `browser-task/0.1` JSON through the authenticated
@@ -41,8 +41,7 @@ access; experimental Laya requires its already running local server.
    **Задания**, inspect its scope/limits, confirm, run, cancel or continue
    a handoff with the remaining budget. The UI is not a natural-language
    planner, and does not invent verification criteria. The local agent can
-   also use the existing LLM assistance protocol; it is not an embedded
-   chat agent. See [browser guide](V0.6-browser-run.md#continuing-after-a-handoff).
+   also use the existing LLM assistance protocol for owned sessions only; the attached service refuses external LLM assistance. It is not an embedded chat agent. See [browser guide](V0.6-browser-run.md#continuing-after-a-handoff).
 6. Inspect results in the local data folder. Attached sessions never claim
    `completed` merely because a file was downloaded. Check document identity,
    contents and signature separately. Do not retry an uncertain operation.
@@ -51,10 +50,17 @@ Cloud providers can receive private visible text or already-filled fields
 from a page. Authorization is explicit per attached service start; this
 is not automatic PII redaction. Successful fixture checks are necessary,
 not sufficient for a real government-portal pilot. Runtime ownership,
-foreign-origin prevention and lost-response repeats remain open. No
-new privileges, constraints or verifier semantics are added by the UI.
+foreign-origin prevention at the network level, per-action operator approvals, and a real Windows/portal gate remain open. Duplicate logical tasks are refused by a durable admission ledger before execution; it does not prove external effects.
 
-Data: `%LOCALAPPDATA%\ReflexMesh\data`. Session address files are protected
+Data: `%LOCALAPPDATA%\ReflexMesh\data`. The shared `requests.sqlite3` stores
+operation IDs and chain IDs, not page content or API keys. Use a unique stable
+task_id per logical operation, including across restart. A repeat is refused
+even if the earlier response was lost; inspect the original session folder
+and reconcile uncertain effects. Do not delete the ledger to retry. New IDs
+must not be used to circumvent reconciliation. Workbench starts its service
+inside a Windows Job Object before releasing bootstrap; attached operator
+browser is not part of this job. Clean shutdown and Windows containment
+remain subject to native acceptance. Session address files are protected
 by the existing service (same-user ACL; do not share them). Settings,
 operator browser profile, traces and documents remain after uninstall;
 they may be private. Stop the service and close the operator browser

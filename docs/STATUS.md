@@ -260,3 +260,19 @@ was blocked before job startup: GitHub run annotation says the account is
 locked due to a billing issue. No setup artifact was created. Local Windows
 build and installed acceptance use the same build/verification scripts;
 these remain pending on a Windows machine.
+
+## M3 Session safety candidate (2026-12-30)
+
+Source changes on `feat/windows-session-safety` over Workbench 8aa3eaa:
+operator grant (origin, permission, browser identity, expiry), external LLM
+assistance refused in attached sessions, persistent admission by task_id,
+shutdown admission fence, Windows Job Object with bootstrap barrier. The
+old `feat/windows-agent` engine is not imported. See [ADR-0004](architecture/ADR-0004-session-authority-and-admission.md).
+
+Deterministic Linux checks: 173 collected, 118 passed, 55 skipped, zero
+failures (new safety tests include concurrent/restart duplicate admission,
+ledger failure, grant scope and shutdown). Native Windows Job Object, installed
+service/browser gates and real sites NOT RUN. The installed acceptance now
+includes the new gates and an attempted duplicate submit on the synthetic site.
+One-action operator approval, backend background effects, post-handoff download
+verification and safe upgrades are still open. No readiness promotion.

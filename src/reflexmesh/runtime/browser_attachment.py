@@ -10,14 +10,39 @@ import http.client
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from reflexmesh.contracts.browser import canonical_origin
+from reflexmesh.contracts.browser import canonical_origin, PERMISSIONS
 from reflexmesh.runtime.runner import RuntimeStop
 
 MAX_DISCOVERY_BYTES = 256 * 1024
+
+
+@dataclass(frozen=True)
+class SessionGrant:
+    """Operator authority, not a task's self-declared scope. Process-local lifetime."""
+    origins: frozenset[str]
+    permissions: frozenset[str]
+    browser_ws: str
+    expires_at: float
+
+    def __post_init__(self):
+        if (type(self.origins) is not frozenset or not self.origins or
+                any(type(o) is not str or canonical_origin(o) != o for o in self.origins) or
+                type(self.permissions) is not frozenset or not self.permissions <= PERMISSIONS - {"switch_tab"} or
+                type(self.browser_ws) is not str or
+                not isinstance(self.expires_at, (int, float)) or not 0 < self.expires_at < float("inf")):
+            raise ValueError("invalid session grant")
+
+    def check(self, task):
+        if time.monotonic() >= self.expires_at:
+            return "session_grant_expired"
+        if not set(task.allowed_origins) <= self.origins or not task.permissions <= self.permissions:
+            return "session_grant_scope_denied"
+        return None
 
 
 @dataclass(frozen=True)
@@ -25,6 +50,7 @@ class BrowserAttachment:
     endpoint: str
     target_id: str
     allow_model_observations: bool = False
+    grant: SessionGrant | None = None
     port: int = field(init=False)
 
     def __post_init__(self):
@@ -37,6 +63,9 @@ class BrowserAttachment:
             raise ValueError("attach target must be a full Chromium page target ID")
         if type(self.allow_model_observations) is not bool:
             raise ValueError("invalid observation consent")
+        if self.grant is not None and (not isinstance(self.grant, SessionGrant) or not re.fullmatch(
+                rf"ws://127\.0\.0\.1:{port}/devtools/browser/[a-fA-F0-9-]+", self.grant.browser_ws)):
+            raise ValueError("grant browser identity must belong to the selected endpoint")
         object.__setattr__(self, "port", port)
         object.__setattr__(self, "endpoint", f"http://127.0.0.1:{port}")
 
@@ -58,6 +87,14 @@ class BrowserAttachment:
             conn.close()
 
     def resolve(self, origins, *, expected_ws: str | None = None) -> str:
+        if self.grant is not None:
+            if time.monotonic() >= self.grant.expires_at:
+                raise RuntimeStop("session_grant_expired")
+            if not set(origins) <= self.grant.origins:
+                raise RuntimeStop("policy_denied")
+            if expected_ws is not None and expected_ws != self.grant.browser_ws:
+                raise RuntimeStop("attachment_changed")
+            expected_ws = self.grant.browser_ws
         version = self._get("/json/version")
         ws = version.get("webSocketDebuggerUrl") if type(version) is dict else None
         # Never follow a discovery response outside the exact chosen local endpoint.

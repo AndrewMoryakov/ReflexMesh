@@ -251,8 +251,15 @@ class EntryPoints(unittest.TestCase):
             (["browser", "serve", "--socket", "svc", "--state-dir", "state"] + common, "serve_browser"),
         ):
             with self.subTest(handler=handler), patch("reflexmesh.runtime.browser_cli." + handler, return_value=19) as call:
+                if handler == "serve_browser":
+                    args += ["--attach-origin", ORIGIN, "--attach-browser-ws", WS, "--attach-permission", "click"]
                 self.assertEqual(main(args), 19)
-                self.assertEqual(attachment_setup(call.call_args.args[0]), spec())
+                att = attachment_setup(call.call_args.args[0])
+                if handler == "serve_browser":
+                    self.assertEqual(att.grant.origins, frozenset({ORIGIN}))
+                    self.assertEqual(att.grant.browser_ws, WS)
+                else:
+                    self.assertEqual(att, spec())
 
     def test_attached_script_does_not_guess_a_missing_click_target(self):
         from reflexmesh.adapters.system_one.decision_providers import answers_for_step, ScriptMismatch

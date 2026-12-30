@@ -113,6 +113,12 @@ def main(argv: list[str] | None = None) -> int:
         attach_parser.add_argument("--attach-target", metavar="ID", help="full page target ID from /json/list; required with --attach-cdp")
         attach_parser.add_argument("--allow-attached-model", action="store_true",
                             help="explicitly permit sending authenticated page observations to the selected decision provider")
+    bserve.add_argument("--attach-origin", action="append", default=[], help="operator-approved canonical origin (repeatable)")
+    bserve.add_argument("--attach-permission", action="append", default=[], help="operator-approved operation (repeatable)")
+    bserve.add_argument("--attach-browser-ws", help="browser identity from the operator's discovery")
+    bserve.add_argument("--attach-grant-seconds", type=float, default=3600, help="grant lifetime, at most one hour")
+    bserve.add_argument("--request-ledger", metavar="FILE", help="durable task admission ledger; default state-dir/requests.sqlite3")
+    bserve.add_argument("--wait-supervisor", action="store_true", help=argparse.SUPPRESS)
     for name, text in (("submit", "send a browser-task/0.1 to a running service"),
                        ("resume", "send a continuation (token, parent_attempt_id, operation, mode, ...)"),
                        ("cancel", "cancel a chain"), ("status", "list the service's chains"),
