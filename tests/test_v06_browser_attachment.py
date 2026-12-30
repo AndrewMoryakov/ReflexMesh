@@ -59,6 +59,17 @@ class Discovery(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeStop, "policy_denied"):
             discover(spec(), [page(url="https://other.example")])
 
+    def test_edge_download_flyout_is_not_a_second_tab(self):
+        # Edge lists its own download flyout as a "page" target right after a download.
+        flyout = page("B" * 32, "edge://downloads/hub")
+        self.assertEqual(discover(spec(), [flyout, page()]), WS)
+        # Nothing else is exempt, and the flyout never stands in for the chosen tab.
+        other = "C" * 32
+        for pages in ([flyout], [flyout, page(other)], [page(), flyout, page(other)],
+                      [page(), page(other, "edge://settings/")], [page(), page(other, "about:blank")]):
+            with self.subTest(pages=pages), self.assertRaisesRegex(RuntimeStop, "attachment_scope_changed"):
+                discover(spec(), pages)
+
     def test_browser_identity_and_redirects(self):
         for ws in ("ws://external.example:9222/devtools/browser/123",
                    "ws://127.0.0.1:9223/devtools/browser/123",
