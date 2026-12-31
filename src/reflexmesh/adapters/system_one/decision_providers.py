@@ -114,8 +114,11 @@ class ValidatingProvider:
     operation, target or parameter is a protocol error, never a guess.
     """
 
-    def __init__(self, inner):
+    def __init__(self, inner, *, secrets=()):
+        from reflexmesh.adapters.system_one.redaction import SecretRedactor
+
         self.inner = inner
+        self._secrets = SecretRedactor(secrets)
         self.last_decision = None
 
     @property
@@ -127,7 +130,17 @@ class ValidatingProvider:
         return self.inner._client  # AttributeError when absent keeps CountingProvider's hasattr honest
 
     def decide(self, state, questions: dict):
-        decision = self.inner.decide(state, questions)
+        # Last boundary before *any* decision provider: includes goal, prior
+        # step results, memory and compiled questions, not just page text.
+        # Structural keys (especially option/slot refs) cannot be rewritten.
+        safe_state = self._secrets.data(state, reject_keys=True)
+        safe_questions = self._secrets.data(questions, reject_keys=True)
+        # A question's type identifies its wire schema, not descriptive
+        # text; do not corrupt it if it coincides with a known secret.
+        if any(safe_questions[name].get("type") != q.get("type") for name, q in questions.items()):
+            from reflexmesh.runtime.runner import RuntimeStop
+            raise RuntimeStop("policy_denied")
+        decision = self.inner.decide(safe_state, safe_questions)
         try:
             self._validate(decision.answers, questions)
         except Exception as exc:

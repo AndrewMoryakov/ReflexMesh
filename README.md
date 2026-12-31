@@ -67,6 +67,12 @@ are not a proof of harmlessness; forms/unknown effects require individual
 approval. Native Windows acceptance remains pending; no parallel autonomous
 Browser Use engine.
 
+The M3 runtime-hardening candidate adds known-secret filtering at the decision
+boundary, fail-closed managed browser recovery, cumulative revision budgets,
+consistent refusal identity, chain finalization evidence for retained downloads
+and strict shared JSON admission. See [STATUS](docs/STATUS.md) for proof and
+limitations; this does not certify real accounts or native installation.
+
 ## In plain words
 
 ### The problem

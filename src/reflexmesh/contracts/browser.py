@@ -66,6 +66,14 @@ def _reject_constant(name):
     raise ValidationError(f"{name} is not valid JSON")
 
 
+def _finite_float(value: str) -> float:
+    # parse_constant alone misses JSON numbers whose exponent overflows float.
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValidationError("JSON number is not finite")
+    return number
+
+
 def _no_duplicate_keys(pairs):
     result = {}
     for key, value in pairs:
@@ -75,8 +83,8 @@ def _no_duplicate_keys(pairs):
     return result
 
 
-def loads_strict(raw) -> object:
-    """JSON text or UTF-8 bytes, at most 64 KiB, with no duplicate keys or NaN/Infinity."""
+def loads_strict(raw, *, max_bytes: int = MAX_INPUT_BYTES) -> object:
+    """Strict UTF-8 JSON. An IPC envelope has its own transport byte limit."""
     if type(raw) is str:
         try:
             data = raw.encode("utf-8")
@@ -86,15 +94,29 @@ def loads_strict(raw) -> object:
         data = raw
     else:
         raise ValidationError("input must be text or bytes")
-    if len(data) > MAX_INPUT_BYTES:
-        raise ValidationError("input exceeds 64 KiB")
+    if len(data) > max_bytes:
+        raise ValidationError("JSON input exceeds byte limit")
     try:
         return json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicate_keys,
-                          parse_constant=_reject_constant)
+                          parse_constant=_reject_constant, parse_float=_finite_float)
     except ValidationError:
         raise
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValidationError("input is not valid JSON") from exc
+
+
+def validate_json_payload(data: object) -> None:
+    """Apply the payload limit even when a caller supplies a decoded object.
+
+    The IPC envelope may escape Unicode and contain metadata; count the nested
+    payload's compact UTF-8 JSON, rather than charging transport overhead twice.
+    """
+    try:
+        raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError, OverflowError) as exc:
+        raise ValidationError("payload is not valid JSON") from exc
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValidationError("payload exceeds 64 KiB")
 
 
 def field_key(name: object) -> str:
@@ -200,6 +222,7 @@ class BrowserTask:
 
     @classmethod
     def from_dict(cls, data: object) -> "BrowserTask":
+        validate_json_payload(data)
         d = _object(data, {"schema_version", "task_id", "revision", "goal", "start_url",
                            "allowed_origins", "permissions", "constraints", "text_slots",
                            "criteria", "limits"}, "browser task")

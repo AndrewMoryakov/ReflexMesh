@@ -78,9 +78,15 @@ and real Windows/portal gates remain open. The approval broker is a Workbench
 feature; direct legacy CLI/embedding without it uses task-grant semantics only.
 Attached downloads are redirected to a private per-chain directory (one-shot
 runs retain their attempt directory). Detach restores Chromium default
-download behavior, not an arbitrary previous CDP override. The existing
-`inspect-download` checks a final detached attempt's own chain/download folder;
-it never proves document identity or which external operation created a file. Duplicate logical tasks are refused by a durable admission ledger before execution; it does not prove external effects.
+download behavior, not an arbitrary previous CDP override.
+`inspect-download` checks the attempt's own chain/download folder after a
+verified detach. If its result says `retained`, the chain must first close
+and produce a matching `chain-finalization.json` receipt; cancellation or
+lease expiry of an idle retained session can produce it without changing
+the original result. No receipt is accepted for an uncertain detach.
+File evidence never proves document identity or which external operation created
+a file. Duplicate logical tasks are refused by a durable admission ledger
+before execution; it does not prove external effects.
 
 Data: `%LOCALAPPDATA%\ReflexMesh\data`. The shared `requests.sqlite3` stores
 operation IDs and chain IDs, not page content or API keys. Use a unique stable
@@ -164,7 +170,8 @@ real cloud use, and real portal use are separate evidence.
 | Install on Windows with no separately installed Python/Git/dependencies | Clean-machine install + launch of the actual EXE; workflow smoke alone is not a clean machine |
 | GUI setup | Real Windows GUI launch, key protection, settings restart; explicit provider check |
 | Existing runtime reuse | Workbench argv/client tests; installed CLI/named-pipe service integration |
-| Attach and export | Verified demo + installed service deny/once smoke + dialog no-auto-OK probe + 2 attach tests × 3 with no skips (export explicitly approved) |
+| Attach and export | Verified demo + installed service deny/once smoke + dialog no-auto-OK probe + 3 attach tests × 3 with no skips (export explicitly approved; retained export after cancel) |
+| Runtime hardening | Mandatory installed regression modules for strict IPC, narrowed budgets/chain finalization, known-secret boundary and guarded pinned Browser Use; no skips |
 | Actual Jev | Separate model demo result with model request evidence |
 | Real gov account | Separate limited pilot after local gate and operator privacy review |
 

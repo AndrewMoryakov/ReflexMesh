@@ -30,7 +30,7 @@ import threading
 import time
 from pathlib import Path
 
-from reflexmesh.contracts.browser import BrowserTask
+from reflexmesh.contracts.browser import BrowserTask, loads_strict, validate_json_payload
 from reflexmesh.contracts.task import ValidationError
 
 MAX_REQUEST = 1 << 20
@@ -82,7 +82,12 @@ class SessionService:
                     except (ValidationError, ValueError, TypeError, AttributeError):
                         return _error("invalid_task")
                     return self.core.execute(task)
-                return self.core.resume(request.get("continuation"))
+                continuation = request.get("continuation")
+                try:
+                    validate_json_payload(continuation)
+                except ValidationError:
+                    return _error("invalid_continuation")
+                return self.core.resume(continuation)
             finally:
                 with self._active:
                     self._active_calls -= 1
@@ -119,8 +124,8 @@ class SessionService:
             response = _error("request_too_large")
         else:
             try:
-                request = json.loads(raw)
-            except ValueError:
+                request = loads_strict(raw, max_bytes=MAX_REQUEST)
+            except ValidationError:
                 response = _error("invalid_request")
             else:
                 try:

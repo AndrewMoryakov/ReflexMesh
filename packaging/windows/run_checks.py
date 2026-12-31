@@ -39,6 +39,12 @@ APPROVALS = [
 ATTACH = [
     "test_v06_browser_real.GenericPath.test_attach_to_running_chromium_keeps_tab_and_profile",
     "test_v06_browser_real.GenericPath.test_attach_to_authenticated_fixture_and_download_statement",
+    "test_v06_browser_real.GenericPath.test_retained_attached_export_is_inspectable_after_chain_cancel",
+]
+HARDENING = [
+    "test_v06_harden_ipc",
+    "test_v06_harden_chain",
+    "test_v06_harden_browser_boundary",
 ]
 
 
@@ -47,11 +53,25 @@ def run(names):
     return result.wasSuccessful() and not result.skipped and result.testsRun == len(names)
 
 
+def run_hardening():
+    # Each module is mandatory in the installed bundle; empty/missing/skipped
+    # suites cannot certify the runtime hardening candidate.
+    for name in HARDENING:
+        suite = unittest.defaultTestLoader.loadTestsFromName(name)
+        expected = suite.countTestCases()
+        if not expected:
+            return False
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        if not result.wasSuccessful() or result.skipped or result.testsRun != expected:
+            return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeat", type=int, choices=(1, 3), default=3)
     args = parser.parse_args()
-    if not run(SAFETY) or not run(APPROVALS) or not run([DEMO,
+    if not run(SAFETY) or not run(APPROVALS) or not run_hardening() or not run([DEMO,
         "test_v06_browser_real.GenericPath.test_operator_approval_does_not_auto_accept_javascript_confirm"]):
         return 1
     sys.path.insert(0, str(Path(__file__).resolve().parent))

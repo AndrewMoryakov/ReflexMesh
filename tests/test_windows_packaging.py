@@ -12,6 +12,15 @@ spec.loader.exec_module(build)
 
 
 class WindowsPackaging(unittest.TestCase):
+    def test_hardening_gates_are_shipped_in_the_installed_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            build.acceptance(stage)
+            for name in ("test_v06_harden_ipc.py", "test_v06_harden_chain.py",
+                         "test_v06_harden_browser_boundary.py"):
+                self.assertEqual((stage / "acceptance" / "tests" / name).read_bytes(),
+                                 (build.ROOT / "tests" / name).read_bytes())
+
     def test_default_builds_cannot_reuse_previous_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp) / "dist"
