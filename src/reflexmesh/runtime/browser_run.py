@@ -24,6 +24,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -31,6 +32,7 @@ from reflexmesh.adapters.system_one.browser_adapter import (
     CAPABILITIES, GenericBrowserAdapter, browser_action_space, chrome_version)
 from reflexmesh.adapters.system_one.decision_providers import ProviderUnavailable, ValidatingProvider
 from reflexmesh.adapters.system_one.harness import CountingProvider
+from reflexmesh.adapters.system_one.redaction import SecretRedactor
 from reflexmesh.contracts.browser import BrowserTask, canonical_origin
 from reflexmesh.runtime.handoff import standalone_chain
 from reflexmesh.runtime.runner import (
@@ -74,10 +76,12 @@ class Journal:
     structural descriptors and counts, never page text or typed content.
     """
 
-    def __init__(self, task: BrowserTask, attempt_id: str, path: Path | None, producer: str):
+    def __init__(self, task: BrowserTask, attempt_id: str, path: Path | None, producer: str, *, secrets=(),
+                 previous_slots=()):
         self.attempt_id, self.producer = attempt_id, producer
-        values = [(s.value, s.reference) for s in task.slots
-                  if s.value and (s.sensitivity == "secret" or len(s.value) >= MIN_SCRUBBED_NORMAL)]
+        self._secret_redactor = SecretRedactor((*secrets, *(s.value for s in task.slots if s.sensitivity == "secret")))
+        values = [(s.value, s.reference) for s in (*previous_slots, *task.slots)
+                  if s.value and s.sensitivity != "secret" and len(s.value) >= MIN_SCRUBBED_NORMAL]
         self._values = sorted(values, key=lambda item: -len(item[0]))
         self.records: list[dict] = []
         self.actions: list[dict] = []
@@ -91,6 +95,7 @@ class Journal:
 
     def scrub(self, value):
         if type(value) is str:
+            value = self._secret_redactor.text(value)
             for text, reference in self._values:
                 value = value.replace(text, f"[slot:{reference}]")
             return value
@@ -118,7 +123,7 @@ class Journal:
                         coverage=report["coverage"], text_chars=report["text_chars"],
                         options=report["options"], page_signature=report["signature"],
                         **({"fields_without_slot": report["fields_without_slot"]} if report.get("fields_without_slot") else {}))
-        self.last_observation = {"observation_id": report["observation_id"], "page": where, "seq": seq}
+        self.last_observation = {"observation_id": report["observation_id"], "page": self.scrub(where), "seq": seq}
         self.emit("options_built", observation_id=report["observation_id"], options=report["option_list"])
         if effect is not None:
             self.emit("effect_assessed", **effect)
@@ -755,6 +760,12 @@ class BrowserRun:
         self.attachment = attachment
         self.format_retries = format_retries   # asking a model again after a malformed reply (mode chat only)
         self.chain = chain             # a TaskChain when run by BrowserCore (handoff in the same session)
+        # A secret from an older revision may still exist in the live session.
+        previous = [run.task for run in chain.runs] if chain is not None else []
+        self._previous_slots = tuple(s for accepted in previous for s in accepted.slots)
+        self._secret_values = tuple(s.value for accepted in (*previous, task) for s in accepted.slots
+                                    if s.sensitivity == "secret" and s.value)
+        self._secret_redactor = SecretRedactor(self._secret_values)
         self.retained = False          # the session outlives this attempt, handed to the chain
         self.restart = False           # the continuation asked to begin again from start_url, in the same session
         self.final_probe = None        # set by an experiment: called with the adapter before the browser may close
@@ -852,7 +863,7 @@ class BrowserRun:
         if problem is not None:
             if self.chain is not None:
                 # The token is already spent: a refused continuation must not leave the browser open unleased.
-                self.chain.close()
+                self.chain.close("continuation_refused")
             return problem
         worker = threading.Thread(target=self._work, name="reflexmesh-browser-loop", daemon=True)
         worker.start()
@@ -920,13 +931,14 @@ class BrowserRun:
             self.gate.stop("cancel_requested")
         self.slot_evidence.bind_dispatch_counter(self.gate.dispatches)
         producer = self.action_provider if self.action_provider in MODEL_PROVIDERS + ("llm",) else "script"
-        self.journal = Journal(task, self.attempt_id, self.out_dir / "trace.jsonl" if self.out_dir else None, producer)
+        self.journal = Journal(task, self.attempt_id, self.out_dir / "trace.jsonl" if self.out_dir else None, producer,
+                               secrets=self._secret_values, previous_slots=self._previous_slots)
         self.journal.emit("task_accepted", task_id=task.task_id, revision=task.revision,
                           permissions=sorted(task.permissions), origins=list(task.allowed_origins),
                           slots=[{"ref": s.reference, "sensitivity": s.sensitivity} for s in task.slots],
                           criteria=[{"id": c.id, "predicate": c.predicate} for c in task.criteria],
-                          limits={"wall_seconds": task.limits.wall_seconds, "max_steps": task.limits.max_steps,
-                                  "max_model_calls": task.limits.max_model_calls})
+                          limits={"wall_seconds": view.limits.wall_seconds, "max_steps": view.limits.max_steps,
+                                  "max_model_calls": view.limits.max_model_calls})
         self.journal.emit("attempt_started", attempt_id=self.attempt_id, provider=self.action_provider,
                           config_id=self.config_id, requested_model=self.requested_model,
                           session_mode="attached" if self.attachment is not None else "launched",
@@ -937,7 +949,8 @@ class BrowserRun:
             self.journal.emit("owner_transferred", session_id=chain.session_id, owner_epoch=chain.owner_epoch,
                               from_attempt=chain.parent())
         if provider is not None:
-            self.provider = JournalingProvider(ValidatingProvider(provider), self.journal, self.requested_model)
+            self.provider = JournalingProvider(ValidatingProvider(provider, secrets=self._secret_values),
+                                               self.journal, self.requested_model)
         self.verifier = CriteriaVerifier(task, self.attempt_id, self.journal,
                                          {check.check_id: check for check in self._claimed})
         return None
@@ -945,10 +958,9 @@ class BrowserRun:
     def _environment(self) -> "BrowserControlledEnvironment":
         """The adapter (the chain's open session, or a new browser) wrapped in this attempt's gate and journal."""
         chain = self.chain
-        continued = chain is not None and chain.session is not None
-        if continued:
-            self.adapter, chain.session = chain.session, None
-        else:
+        self.adapter = chain.take_session() if chain is not None else None
+        continued = self.adapter is not None
+        if not continued:
             self.adapter = GenericBrowserAdapter(self.task, chrome=self.chrome, sandbox=self.sandbox,
                                                  headless=self.headless, attachment=self.attachment,
                                                  download_parent=chain.out_dir if chain is not None else self.out_dir,
@@ -1054,7 +1066,7 @@ class BrowserRun:
         problem = self._begin(provider_needed=False)
         if problem is not None:
             self.chain.assist = None
-            self.chain.close()
+            self.chain.close("continuation_refused")
             return problem
         self.assist_left = ASSIST_STEPS
         try:
@@ -1154,7 +1166,8 @@ class BrowserRun:
         return self._assist_close()
 
     def _assist_close(self) -> dict:
-        self.chain.assist = None
+        with self.chain.lock:
+            self.chain.assist = None
         self._release_session()
         return self._finish(self.started, {"worker_stopped": True, "watchdog_kill": False})
 
@@ -1162,7 +1175,13 @@ class BrowserRun:
         """`browser-progress/0.1`: never completed, never a result; a new one-time token every time."""
         self._last_obs = obs
         chain, report = self.chain, self.adapter.report
-        token, lease = chain.issue_token(self.attempt_id)
+        with chain.lock:
+            stop = ("cancel_requested" if chain.closed or self._cancel.is_set() else
+                    "deadline" if self.gate.deadline_expired() else None)
+            if stop is None:
+                token, lease = chain.issue_token(self.attempt_id)
+        if stop is not None:
+            return self._assist_stop(stop)
         parts = urlsplit(str(report.get("url") or ""))
         options = list(report.get("option_list") or [])
         options += [{"ref": None, "operation": op} for op in ("scroll", "wait") if op in self.task.permissions]
@@ -1171,10 +1190,11 @@ class BrowserRun:
                 "revision": self.task.revision, "chain_id": chain.chain_id, "attempt_id": self.attempt_id,
                 "phase": "awaiting_proposal",
                 "observation": {"observation_id": report.get("observation_id"),
-                                "page": f"{parts.scheme}://{parts.netloc}{parts.path}",
-                                "title": (obs.fields or {}).get("title"), "text": obs.text,
+                                "page": self._secret_redactor.text(f"{parts.scheme}://{parts.netloc}{parts.path}"),
+                                "title": self._secret_redactor.text((obs.fields or {}).get("title")),
+                                "text": self._secret_redactor.text(obs.text),
                                 "coverage": report.get("coverage")},
-                "action_options": options, "text_slot_refs": list(self.task.slot_references),
+                "action_options": self._secret_redactor.data(options), "text_slot_refs": list(self.task.slot_references),
                 "criteria": [{k: r.get(k) for k in ("id", "status", "reason")} for r in self.verifier.result_rows()],
                 "assistance_steps_remaining": self.assist_left,
                 "remaining_budget": {"steps": max(0, self.view.limits.max_steps - snapshot["steps"]),
@@ -1334,15 +1354,22 @@ class BrowserRun:
 
     # ── the result ──
     def _refusal(self, status: str, reason: str, detail: dict) -> dict:
+        chain = self.chain
         result = {"schema_version": RESULT_SCHEMA, "task_id": self.task.task_id, "revision": self.task.revision,
-                "chain_id": self.attempt_id, "attempt_id": self.attempt_id, "parent_attempt_id": None,
+                "chain_id": chain.chain_id if chain is not None else self.attempt_id,
+                "attempt_id": self.attempt_id, "parent_attempt_id": chain.parent() if chain is not None else None,
                 "attempt_status": status, "stop_reason": reason, "task_outcome": "unknown",
                 "execution_outcome": "not_started", "outputs": [], "verification": [], "actions": [],
-                "detail": detail, "handoff": None, "components": self._components(),
-                "cleanup": {"status": "not_started"}, "trace_ref": None}
+                "detail": self._secret_redactor.data(detail), "handoff": None, "components": self._components(),
+                "cleanup": {"status": "not_started"}, "trace_ref": None,
+                **({"session_id": chain.session_id, "owner_epoch": chain.owner_epoch,
+                    "chain_budget": {"used": dict(chain.used), "remaining": chain.remaining()}}
+                   if chain is not None else {})}
         if self.out_dir is not None:
             self.out_dir.mkdir(parents=True, exist_ok=True)
             _write_whole(self.out_dir / "result.json", result)
+        if chain is not None:
+            chain.record(self.attempt_id, None, [], [])
         return result
 
     def _terminal(self) -> tuple[str, str, dict | None]:
@@ -1431,42 +1458,55 @@ class BrowserRun:
         elif accepted == 2 and status != "cancelled":
             status, reason = "incomplete", "deadline"
         refused_transfer = None
-        if self.retained and (status, reason) != ("incomplete", "needs_handoff"):
-            refused_transfer = "attempt_not_handed_off"
-        elif self.retained and (chain.closed or chain.handoffs_used >= chain.root_limits.max_handoffs):
-            refused_transfer = "chain_closed" if chain.closed else "handoff_limit"
-        if refused_transfer:
-            self.retained = False
-            self.adapter.close()
-        journal.emit("terminal", attempt_status=status, stop_reason=reason, handoff_reason=handoff_reason)
-        cleanup = self._cleanup()
-        try:
-            snapshot = gate.snapshot()
-            # The terminal transition now owns its gate number: assess once more with it counted.
-            constraints.update(self._constraint_rows(snapshot, gate.slot_snapshot(), repeats))
-        except RuntimeStop:
-            pass
-        limits = self.view.limits
-        steps, calls = snapshot["steps"], snapshot["model_calls"]
-        actions = journal.actions
-        continuation = None
-        if chain is not None:
-            chain.record(self.attempt_id, snapshot, actions, constraints.rows())
+        # A late worker or an in-flight command can never create an idle handoff
+        # or new detach evidence, regardless of an optimistic adapter flag.
+        quiescent = bool(notes.get("worker_stopped")) and snapshot is not None and not snapshot["in_flight"]
+        retaining = bool(self.retained) and quiescent
+        if not quiescent:
+            self._no_transfer = True
             if self.retained:
-                chain.session = self.adapter
-                token, lease = chain.issue_token(self.attempt_id)
-                journal.emit("handoff_created", session_id=chain.session_id, owner_epoch=chain.owner_epoch,
-                             lease_seconds=round(lease, 3))
-                continuation = {"allowed": True, "token": token, "expires_in_seconds": round(lease, 3),
-                                "parent_attempt_id": self.attempt_id, "modes": ["jev", "llm"],
-                                "session_id": chain.session_id}
+                refused_transfer = "session_not_quiescent"
+        # For a retained session, publishing the final attempt, parking the adapter
+        # and issuing its lease must be atomic against chain.cancel/expire.
+        with chain.lock if chain is not None and retaining else nullcontext():
+            if retaining and (status, reason) != ("incomplete", "needs_handoff"):
+                refused_transfer = "attempt_not_handed_off"
+            elif retaining and (self.adapter.closed or getattr(self.adapter, "_killed", True)):
+                refused_transfer = "session_not_quiescent"
+            elif retaining and (chain.closed or chain.handoffs_used >= chain.effective_limits.max_handoffs):
+                refused_transfer = "chain_closed" if chain.closed else "handoff_limit"
+            if refused_transfer:
+                retaining = False
+            self.retained = retaining
+            journal.emit("terminal", attempt_status=status, stop_reason=reason, handoff_reason=handoff_reason)
+            cleanup = self._cleanup(detach_safe=quiescent, retained=retaining)
+            try:
+                snapshot = gate.snapshot()
+                # The terminal transition now owns its gate number: assess once more with it counted.
+                constraints.update(self._constraint_rows(snapshot, gate.slot_snapshot(), repeats))
+            except RuntimeStop:
+                pass
+            limits = self.view.limits
+            steps, calls = snapshot["steps"], snapshot["model_calls"]
+            actions = journal.actions
+            continuation = None
+            if chain is not None:
+                chain.record(self.attempt_id, snapshot, actions, constraints.rows())
+                if retaining:
+                    token, lease = chain.park_session(self.adapter, self.attempt_id)
+                    journal.emit("handoff_created", session_id=chain.session_id, owner_epoch=chain.owner_epoch,
+                                 lease_seconds=round(lease, 3))
+                    continuation = {"allowed": True, "token": token, "expires_in_seconds": round(lease, 3),
+                                    "parent_attempt_id": self.attempt_id, "modes": ["jev", "llm"],
+                                    "session_id": chain.session_id}
+                else:
+                    continuation = {"allowed": False, "reason": refused_transfer or "session_not_transferable"}
             else:
-                continuation = {"allowed": False, "reason": refused_transfer or "session_not_transferable"}
-                if chain.assist is None:
-                    chain.close()
-        else:
-            # A one-shot attempt holds no session after it returns: nothing to resume (section 14).
-            continuation = {"allowed": False, "reason": "no_session_service"}
+                continuation = {"allowed": False, "reason": "no_session_service"}
+        if chain is not None and not retaining and chain.assist is None:
+            chain.close(reason)
+            if cleanup.get("status") == "detached":
+                chain.finalize_downloads(self.adapter, self.attempt_id, reason)
         unsettled = any(a["effect"] == "unknown" for a in actions) or bool(snapshot["in_flight"])
         outcome = ("fail" if constraints.has_fail() or (status == "failed" and reason in
                                                        ("postcondition_failed", "constraint_violated"))
@@ -1535,8 +1575,8 @@ class BrowserRun:
             "chain_id": chain.chain_id if chain is not None else self.attempt_id, "attempt_id": self.attempt_id,
             "parent_attempt_id": chain.attempts[-2] if chain is not None and len(chain.attempts) > 1 else None,
             "observation_ref": (last or {}).get("observation_id"), "page": (last or {}).get("page"),
-            "available_actions": list(report.get("option_list") or []),
-            "fields_without_slot": list(report.get("fields_without_slot") or []),
+            "available_actions": self._secret_redactor.data(list(report.get("option_list") or [])),
+            "fields_without_slot": self._secret_redactor.data(list(report.get("fields_without_slot") or [])),
             "operations": [{"id": a["id"], "attempt_id": a.get("attempt_id", self.attempt_id),
                             "operation": a["operation"], "producer": a.get("producer"), "option_ref": a["option_ref"],
                             "slot_ref": a["slot_ref"], "driver_outcome": a["driver_outcome"], "effect": a["effect"]}
@@ -1545,19 +1585,20 @@ class BrowserRun:
                                    if a["effect"] == "unknown" and a["operation"] != "navigate"],
             "criteria": [{k: row.get(k) for k in ("id", "status", "reason")} for row in criteria],
             "permissions": sorted(self.task.permissions), "text_slot_refs": list(self.task.slot_references),
-            "owner": ({"session_id": chain.session_id, "owner_epoch": chain.owner_epoch, "session_open": self.retained}
+            "owner": ({"session_id": chain.session_id, "owner_epoch": chain.owner_epoch,
+                       "session_open": bool((continuation or {}).get("allowed"))}
                       if chain is not None else {"session_open": False}),
             "remaining": chain.remaining() if chain is not None else None,
             "continuation": continuation}
 
-    def _cleanup(self) -> dict:
+    def _cleanup(self, *, detach_safe: bool = True, retained: bool | None = None) -> dict:
         adapter = self.adapter
         if adapter is None:
             return {"status": "not_created"}
         download_scope = ({"download_scope": "chain", "download_chain_id": self.chain.chain_id,
                            "download_session_id": self.chain.session_id}
                           if self.chain is not None and self.attachment is not None else {})
-        if self.retained:
+        if (self.retained if retained is None else retained):
             # Handed to the chain: the browser stays open under its lease; the chain closes it.
             return {"status": "retained", "session_id": self.chain.session_id, "profile_removed": False,
                     **({"browser_owned": False, **download_scope, "download_dir": str(adapter.download_dir.resolve())
@@ -1566,10 +1607,11 @@ class BrowserRun:
             try:
                 adapter.close()
             except Exception:
-                pass
-            return {"status": "detached" if adapter.detach_verified else "unknown",
+                detach_safe = False
+            detached = detach_safe and adapter.detach_verified is True and getattr(adapter, "_killed", True) is False
+            return {"status": "detached" if detached else "unknown",
                     "profile_removed": False, "browser_owned": False,
-                    "connection_quarantined": not adapter.detach_verified, **download_scope,
+                    "connection_quarantined": not detached, **download_scope,
                     "download_dir": str(adapter.download_dir.resolve()) if adapter.download_dir is not None else None}
         profile = adapter.profile_dir
         try:

@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
 
+from reflexmesh.adapters.system_one.redaction import SecretRedactor
 from reflexmesh.contracts.browser import BrowserTask, READ_OPERATIONS, canonical_origin
 from reflexmesh.runtime.runner import RuntimeStop
 from reflexmesh.runtime.browser_attachment import AttachmentLease, BrowserAttachment
@@ -271,13 +272,188 @@ def _guard_watchdogs(session):
             current.remove(handler)
 
 
-def _guarded_session_class(base, *, attached: bool):
+def _guarded_session_class(base, *, attached: bool, target_id=None, origin_allowed=None):
+    """The pinned backend has its own recovery and focus mechanisms beyond
+    watchdogs. A managed session must not restore authority after loss.
+
+    For a fresh, owned browser its initial blank page is part of approved
+    startup. Subsequent switches require an explicit committed switch command.
+    For an attachment even startup may not replace, navigate or select a
+    different page. Install the per-instance SessionManager guard before
+    upstream starts its asynchronous CDP monitoring, not after connection.
+    """
+    attached_target = target_id
+
     class GuardedSession(base):
+        def _authority_lost(self):
+            object.__setattr__(self, "_rm_authority_failed", True)
+
+        def require_authority(self):
+            from websockets.protocol import State
+
+            ws = getattr(getattr(self, "_cdp_client_root", None), "ws", None)
+            if (self.__dict__.get("_rm_authority_failed") or
+                    (self.__dict__.get("_rm_connected") and
+                     (not self.agent_focus_target_id or ws is None or ws.state is not State.OPEN or
+                      (attached and self.agent_focus_target_id != target_id)))):
+                self._authority_lost()
+                raise RuntimeStop("attachment_changed" if attached else "executor_unavailable")
+
+        def __setattr__(self, name, value):
+            if name == "session_manager" and value is not None:
+                from browser_use.browser.session_manager import SessionManager
+
+                if type(value) is not SessionManager:
+                    raise RuntimeStop("adapter_contract_unsupported")
+
+                async def lost_focus(crashed_target_id):
+                    # SessionManager normally creates or activates a different
+                    # page directly, *without* a BrowserSession event.
+                    self._authority_lost()
+
+                value._recover_agent_focus = lost_focus
+                original_targets = value.get_all_page_targets
+
+                def startup_targets():
+                    pages = original_targets()
+                    if attached and self.__dict__.get("_rm_connecting"):
+                        if (len(pages) != 1 or pages[0].target_id != target_id or
+                                origin_allowed is None or not origin_allowed(pages[0].url)):
+                            self._authority_lost()
+                            self.require_authority()
+                    return pages
+
+                value.get_all_page_targets = startup_targets
+            super().__setattr__(name, value)
+
         async def attach_all_watchdogs(self):
             if self._watchdogs_attached:
                 return
             await super().attach_all_watchdogs()
             _guard_watchdogs(self)
+
+        async def connect(self, cdp_url=None):
+            # One startup only. A stale/lost connection cannot become a
+            # second implicit admission of the browser.
+            self.require_authority()
+            if self.__dict__.get("_rm_connection_attempted"):
+                self._authority_lost()
+                self.require_authority()
+            object.__setattr__(self, "_rm_connection_attempted", True)
+            object.__setattr__(self, "_rm_connecting", True)
+            try:
+                result = await super().connect(cdp_url=cdp_url)
+                object.__setattr__(self, "_rm_connected", True)
+                self.require_authority()
+                return result
+            except BaseException:
+                self._authority_lost()
+                raise
+            finally:
+                object.__setattr__(self, "_rm_connecting", False)
+
+        def _attach_ws_drop_callback(self):
+            # Do not call upstream's reconnect scheduler.
+            root = self._cdp_client_root
+            task = getattr(root, "_message_handler_task", None)
+            if task is None:
+                raise RuntimeStop("adapter_contract_unsupported")
+
+            def lost(future):
+                if not future.cancelled():
+                    future.exception()  # consume exception; no raw backend diagnostic
+                if not self._intentional_stop:
+                    self._authority_lost()
+
+            if task.done():
+                lost(task)
+                self.require_authority()
+            else:
+                task.add_done_callback(lost)
+
+        async def _auto_reconnect(self, max_attempts=3):
+            self._authority_lost()
+
+        async def reconnect(self):
+            self._authority_lost()
+            self.require_authority()
+
+        async def get_or_create_cdp_session(self, target_id=None, focus=True):
+            self.require_authority()
+            # Focus can only change at initial setup and during the approved
+            # switch below. Other low-level reads may use iframe CDP sessions.
+            current = self.agent_focus_target_id
+            selected = target_id
+            if focus and selected is not None and selected != current:
+                if not (self.__dict__.get("_rm_connecting") or
+                        selected == self.__dict__.get("_rm_switch_target")):
+                    raise RuntimeStop("policy_denied")
+            if attached and selected is not None:
+                # The only authorized page is the startup target. Focusless
+                # same-origin iframe reads retain the upstream CDP path.
+                target = self.session_manager.get_target(selected)
+                if (selected != attached_target and
+                        (focus or not target or target.target_type != "iframe")):
+                    raise RuntimeStop("attachment_changed")
+            result = await super().get_or_create_cdp_session(target_id=selected, focus=focus)
+            self.require_authority()
+            return result
+
+        async def on_TabClosedEvent(self, event):
+            # Do not call BrowserSession's switch-to-recent/blank-tab path.
+            if not self.agent_focus_target_id or event.target_id == self.agent_focus_target_id:
+                self._authority_lost()
+
+        async def on_TabCreatedEvent(self, event):
+            # A page may create another tab itself, but BrowserSession must
+            # not switch to it or apply viewport changes on it in the background.
+            if attached and event.target_id != target_id:
+                self._authority_lost()
+
+        async def on_CloseTabEvent(self, event):
+            raise RuntimeStop("policy_denied")
+
+        async def on_SwitchTabEvent(self, event):
+            # The pinned Tools.click may dispatch this automatically. Only
+            # switch_approved (called by our committed explicit command)
+            # may invoke the base handler.
+            raise RuntimeStop("policy_denied")
+
+        async def switch_approved(self, approved_target):
+            from browser_use.browser.events import SwitchTabEvent
+
+            self.require_authority()
+            if attached or not approved_target or approved_target == self.agent_focus_target_id:
+                raise RuntimeStop("policy_denied")
+            target = self.session_manager.get_target(approved_target)
+            if target is None or origin_allowed is None or not origin_allowed(target.url):
+                raise RuntimeStop("stale_target")
+            object.__setattr__(self, "_rm_switch_target", approved_target)
+            try:
+                result = await super().on_SwitchTabEvent(SwitchTabEvent(target_id=approved_target))
+                self.require_authority()
+                return result
+            finally:
+                object.__setattr__(self, "_rm_switch_target", None)
+
+        async def on_AgentFocusChangedEvent(self, event):
+            self.require_authority()
+            # Legitimate explicit switch and navigation already set focus
+            # before publishing this event. Never accept a reassignment.
+            if event.target_id != self.agent_focus_target_id:
+                raise RuntimeStop("policy_denied")
+            return await super().on_AgentFocusChangedEvent(event)
+
+        async def on_NavigateToUrlEvent(self, event):
+            self.require_authority()
+            if event.new_tab:
+                raise RuntimeStop("policy_denied")
+            return await super().on_NavigateToUrlEvent(event)
+
+        async def _close_extension_options_pages(self):
+            # Browser Use may close unrelated extension tabs after navigation.
+            # Extensions are disabled for the managed browser.
+            return None
 
         async def stop(self):
             if not attached:
@@ -311,10 +487,13 @@ def _backend_class():
     from systemone_harness.envs.browser import BrowserEnvironment
 
     class ControlledBackend(BrowserEnvironment):
-        def __init__(self, *, profile_options: dict, operator_approvals=False, **kwargs):
+        def __init__(self, *, profile_options: dict, operator_approvals=False,
+                     attachment_target=None, origin_allowed=None, **kwargs):
             super().__init__(**kwargs)
             self.profile_options = dict(profile_options)
             self.operator_approvals = operator_approvals
+            self.attachment_target = attachment_target
+            self.origin_allowed = origin_allowed
 
         async def _start(self):
             if self._session is not None:
@@ -322,7 +501,8 @@ def _backend_class():
             from browser_use import Tools
             from browser_use.browser import BrowserProfile, BrowserSession
 
-            session_class = (_guarded_session_class(BrowserSession, attached=bool(self.cdp_url))
+            session_class = (_guarded_session_class(BrowserSession, attached=bool(self.cdp_url),
+                                                   target_id=self.attachment_target, origin_allowed=self.origin_allowed)
                              if self.cdp_url or self.operator_approvals else BrowserSession)
             if self.cdp_url:
                 # Explicitly borrowed browser: do not restore/save its storage, grant
@@ -335,7 +515,7 @@ def _backend_class():
                 # real profile. BrowserSession itself reconstructs the profile.
                 with tempfile.TemporaryDirectory(prefix=PROFILE_PREFIX) as scratch:
                     profile = BrowserProfile(cdp_url=self.cdp_url, is_local=False, keep_alive=True,
-                                             permissions=[], storage_state=None, user_data_dir=scratch,
+                                             permissions=[], storage_state=None, user_data_dir=scratch, no_viewport=True,
                                              **self.profile_options)
                     self._session = session_class(browser_profile=profile, cdp_url=self.cdp_url, is_local=False)
                     resolved = self._session.browser_profile
@@ -361,6 +541,7 @@ class GenericBrowserAdapter:
                  sandbox: bool = True, headless: bool = True, attachment: BrowserAttachment | None = None,
                  download_parent: Path | None = None, operator_approvals: bool = False):
         self.task = task
+        self._secrets = SecretRedactor(slot.value for slot in task.slots if slot.sensitivity == "secret")
         self.chrome, self.sandbox, self.headless = chrome, sandbox, headless
         self.attachment = attachment
         self._attachment_lock = threading.RLock()
@@ -405,9 +586,11 @@ class GenericBrowserAdapter:
     def rebind_task(self, task: BrowserTask) -> None:
         """A continued session serves the chain's current revision: its slots and its (never wider) origins."""
         self.task = task
+        self._secrets.update(slot.value for slot in task.slots if slot.sensitivity == "secret")
         self._allowed = frozenset(task.allowed_origins)
         if self.backend is not None:
             self.backend.start_url = task.start_url
+            self.backend.text_chars = MAX_TEXT_CHARS + self._secrets.max_length
             if self.attachment is not None and getattr(self.backend, "_session", None) is not None:
                 self.backend._session.browser_profile.allowed_domains = sorted(self._allowed)
 
@@ -437,6 +620,8 @@ class GenericBrowserAdapter:
             if self._operator_approvals:
                 options["permissions"] = []
             if self.attachment is not None:
+                # Attached BrowserProfile supplies permissions=[] explicitly.
+                options.pop("permissions", None)
                 options["downloads_path"] = str(self.download_dir.resolve())
             # The backend's own text map holds labels, never values: a value reaches the page
             # only through the prepared, witnessed text command.
@@ -446,7 +631,9 @@ class GenericBrowserAdapter:
                 self.backend = _backend_class()(
                     profile_options=options, operator_approvals=self._operator_approvals, headless=self.headless, executable_path=self.chrome, cdp_url=self._attachment_ws,
                     start_url=None if self.attachment is not None else self.task.start_url, user_data_dir=self.profile_dir,
-                    text_chars=MAX_TEXT_CHARS, max_elements=MAX_ELEMENTS,
+                    attachment_target=self.attachment.target_id if self.attachment else None,
+                    origin_allowed=self._origin_allowed,
+                    text_chars=MAX_TEXT_CHARS + self._secrets.max_length, max_elements=MAX_ELEMENTS,
                     text_values={s.reference: s.reference for s in self.task.slots})
         return self.backend
 
@@ -520,6 +707,10 @@ class GenericBrowserAdapter:
             self._attachment_lease = None
 
     def _check_attachment(self) -> None:
+        session = getattr(self.backend, "_session", None)
+        require = getattr(session, "require_authority", None)
+        if callable(require):
+            require()
         if self.attachment is None:
             return
         if self.closed or self._killed or self._attachment_ws is None:
@@ -560,6 +751,7 @@ class GenericBrowserAdapter:
     # ── observation ──
     async def _capture(self):
         backend = self.backend
+        self._check_attachment()
         if self.attachment is not None:
             # First start is an attachment, not a navigation. Refuse changes
             # before asking the backend to capture any page content.
@@ -589,8 +781,8 @@ class GenericBrowserAdapter:
         previous = entries[at - 1].get("url") if at and at - 1 < len(entries) else None
         doc = {"frame_id": frame.get("id"), "loader_id": frame.get("loaderId"), "target_id": cdp.target_id,
                "url": state.url, "previous_url": previous, "frames": frames}
+        self._check_attachment()
         if self.attachment is not None:
-            self._check_attachment()
             if doc["target_id"] != self.attachment.target_id or not self._origin_allowed(str(doc["url"] or "")):
                 raise RuntimeStop("attachment_changed")
         return obs, state, nodes, doc
@@ -616,13 +808,8 @@ class GenericBrowserAdapter:
                 bool(disabled), urlsplit(href).path if href else "", bool(node.is_visible is not False))
 
     def _scrub(self, text):
-        """Secret slot values never reach the model or a log; normal ones never reach a log."""
-        if type(text) is not str:
-            return text
-        for slot in self.task.slots:
-            if slot.sensitivity == "secret" and slot.value:
-                text = text.replace(slot.value, "[secret]")
-        return text
+        """Filter every known current/previous secret in model-visible text."""
+        return self._secrets.text(text)
 
     def _record_session(self) -> None:
         """The browser this attempt launched: its process (a child of this one) and its debugging port."""
@@ -763,23 +950,38 @@ class GenericBrowserAdapter:
                 if key in usable:
                     node, sig, frames_of = usable[key]
                     if not any(slot.fits(self._field_name(node)) for slot in self.task.slots):
-                        without_slot.append(self._scrub(str(sig[2])))   # nothing may go there: no question for the model
+                        without_slot.append(self._scrub(self._field_name(node))[:MAX_NAME])   # nothing may go there: no question for the model
                         continue
                     fields[key] = self._scrub(label)
                     table[("text_fields", key)] = target("text_fields", key, node, sig, frames_of)
         if "select_option" in granted:
-            for key, label in (obs.candidates.get("options") or {}).items():
-                index, _, text = key.partition(":")
+            raw_options = obs.candidates.get("options") or {}
+            for ordinal, (raw_key, label) in enumerate(raw_options.items()):
+                index, _, text = raw_key.partition(":")
                 if index in usable:
                     node, sig, frames_of = usable[index]
+                    key = raw_key
+                    # A dropdown's upstream option key includes its literal
+                    # text. Keep that text private; use a collision-free
+                    # local ref for sensitive choices, never a secret digest.
+                    if self._secrets.contains(key):
+                        key = f"{index}:@{ordinal}"
+                        while key in raw_options or key in options:
+                            key += "@"
+                        if self._secrets.contains(key):
+                            # e.g. a very short secret coinciding with the
+                            # numeric control id. Do not send an unsafe ref.
+                            continue
                     options[key] = self._scrub(label)
                     table[("options", key)] = target("options", key, node, sig, frames_of, option_text=text)
         if "switch_tab" in granted and self.attachment is None:
+            suffixes = [str(getattr(tab, "target_id", "") or "")[-4:] for tab in state.tabs or []]
             for tab in state.tabs or []:
                 tab_id = str(getattr(tab, "target_id", "") or "")
                 short = tab_id[-4:]
-                if (short and tab_id != doc["target_id"] and self._origin_allowed(str(tab.url or ""))):
-                    tabs[short] = self._scrub(str(getattr(tab, "title", "") or tab.url or short)[:MAX_NAME])
+                if (short and suffixes.count(short) == 1 and not self._secrets.contains(short)
+                        and tab_id != doc["target_id"] and self._origin_allowed(str(tab.url or ""))):
+                    tabs[short] = self._scrub(str(getattr(tab, "title", "") or tab.url or short))[:MAX_NAME]
                     table[("tabs", short)] = Target(kind="tabs", key=short, operation="switch_tab",
                                                     target_id=tab_id, tab_id=tab_id, name=tabs[short])
         history = {}
@@ -794,7 +996,7 @@ class GenericBrowserAdapter:
         if fields and self._registry is not None:
             candidates["text_fields"] = fields
             candidates["text_values"] = {
-                slot.reference: (f"{slot.reference}: {slot.value[:200]}" if slot.sensitivity == "normal"
+                slot.reference: (f"{slot.reference}: {self._scrub(slot.value)[:200]}" if slot.sensitivity == "normal"
                                  else f"{slot.reference}: (secret value, not shown)")
                 for slot in self.task.slots
                 if any(slot.fits(table[("text_fields", key)].field_name) for key in fields)}
@@ -806,9 +1008,29 @@ class GenericBrowserAdapter:
             candidates["history"] = history
         self._table = table
 
+        # Upstream raw DOM text can include frame content omitted from the
+        # admitted controls (same-site, different-origin in-process iframe).
+        # Never pass that representation if any frame origin is different or
+        # unproven. Retain the filtered control labels and mark partial coverage.
+        foreign_frame = any(canonical_origin(frame.get("url") or "") != main_origin
+                            for ident, frame in doc["frames"].items() if ident != main_frame)
+        omit_summary = bool(foreign_frame or skipped_frames or frames_not_offered)
+        if omit_summary:
+            obs.text = "\n".join(f"{kind} {key}: {label}" for kind, choices in candidates.items()
+                                 if kind != "text_values" for key, label in choices.items())
+        # The backend gives at most MAX_TEXT_CHARS plus a bounded
+        # lookahead (longest encoded secret) of the body, so known matches
+        # intersecting our prefix cannot be clipped before redaction.
+        text_cut = len(obs.text) > MAX_TEXT_CHARS
+        if text_cut:
+            obs.text = self._secrets.prefix(obs.text, MAX_TEXT_CHARS)[:MAX_TEXT_CHARS] + " …"
+            settings = (obs.fields or {}).get("set")
+            if settings and not omit_summary:
+                obs.text += "\nSet so far: " + self._scrub("; ".join(settings)) + "."
+        else:
+            obs.text = self._scrub(obs.text)
         considered = set(elements) | set(fields) | {k.partition(":")[0] for k in options}
         unreachable = [k for k in usable if k not in considered and k not in select_keys]
-        text_cut = obs.text.endswith(" …")
         # The scroll offset lives in `page_info`; the summary's own pixels_* attributes stay 0
         # (SystemOneHarness reads those and so never reports content outside the window).
         info = getattr(state, "page_info", None)
@@ -820,7 +1042,7 @@ class GenericBrowserAdapter:
             reasons.append("text_truncated")
         if blank:
             reasons.append("blank_page")
-        if skipped_frames or frames_not_offered:
+        if omit_summary:
             reasons.append("frame_content_not_offered")
         if below:
             reasons.append("more_content_below")
@@ -831,26 +1053,28 @@ class GenericBrowserAdapter:
                     "controls_not_offered": len(unreachable), "disabled_omitted": disabled,
                     "frame_nodes_omitted": skipped_frames, "frames_not_offered": frames_not_offered,
                     "next_window": "scroll" if (below or above) else None}
-        obs.candidates = candidates
+        obs.candidates = self._secrets.data(candidates, reject_keys=True)
         obs.text = self._scrub(obs.text)
         # No observation id here: SystemOneHarness hashes these fields to notice an action repeated on an
         # unchanged state, and a fresh id every step would make every state look new (V0.6 section 8).
         # The scroll offset is state too: a page whose text does not change as it scrolls (the whole text is read,
         # new items load only near the bottom) is a different view after each scroll. SystemOneHarness hashes
         # these fields for its own "same action on the same state" stop, so the offset belongs here as well.
-        obs.fields = {"url": url, "title": self._scrub(str(state.title or "")), "controls": len(considered),
-                      "tabs": len(tabs) + 1, "coverage": coverage, "scroll_y": above}
+        obs.fields = self._secrets.data({"url": url, "title": str(state.title or ""), "controls": len(considered),
+                      "tabs": len(tabs) + 1, "coverage": coverage, "scroll_y": above})
         self.report = {
             "observation_id": oid, "url": url, "coverage": coverage,
             "text_chars": len(obs.text), "options": {kind: len(values) for kind, values in candidates.items()
                                                       if kind != "text_values"},
             "option_list": [{"ref": f"{oid}:{kind}:{key}", "operation": KIND_OPERATION.get(kind, "go_back"),
-                             "role": entry.role, "name": entry.name,
+                             "role": entry.role, "name": self._scrub(
+                                 self._field_name(usable[str(entry.index)][0])
+                                 if str(entry.index) in usable else entry.name)[:MAX_NAME],
                              **({"slot_refs": [slot.reference for slot in self.task.slots if slot.fits(entry.field_name)]}
                                 if kind == "text_fields" else {})}
                             for (kind, key), entry in table.items()],
             "fields_without_slot": without_slot,
-            "signature": self._page_signature(obs, url), "scroll_y": above}
+            "signature": self._page_signature(obs, self._scrub(url)), "scroll_y": above}
         if self._pending_effect is not None:
             self.effect_report = self._assess_effect(self._pending_effect, nodes)
             self._pending_effect = None
@@ -966,7 +1190,7 @@ class GenericBrowserAdapter:
                 raise RuntimeStop("invalid_action") from None
             if not next(slot for slot in self.task.slots if slot.reference == captured["value"]).fits(entry.field_name):
                 raise RuntimeStop("slot_field_mismatch")
-        _, state, nodes, doc = self.backend._run(self._capture())
+        fresh_obs, state, nodes, doc = self.backend._run(self._capture())
         if operation == "switch_tab":
             # What matters is the destination tab, not the page in front (which may be blank).
             tab = next((t for t in state.tabs or [] if str(getattr(t, "target_id", "")) == entry.tab_id), None)
@@ -987,7 +1211,10 @@ class GenericBrowserAdapter:
                 if fresh is None or fresh["loader"] != entry.frame_loader:
                     self._stale()
             if operation == "select_option":
-                params_fresh = (("option", f"{index}:{entry.option_text}"),)
+                raw_choice = f"{index}:{entry.option_text}"
+                if raw_choice not in (fresh_obs.candidates.get("options") or {}):
+                    self._stale()
+                params_fresh = (("option", raw_choice),)
             elif operation == "type_text":
                 # The signature cuts names to MAX_NAME, so a label changed after the first 80 characters passes it; the
                 # slot was allowed for the name observed, and a field renamed since is not that field (review of #14).
@@ -1025,7 +1252,7 @@ class GenericBrowserAdapter:
         if operation in ("wait", "scroll"):
             self._check_attachment()
             return ActionIntent(operation, digest(scope, page, prepared.observation_id, prepared.ref),
-                                None, True, detail)
+                                None, True, self._secrets.data(detail))
         obs, state, nodes, doc = self._approval_capture()
         entry = prepared.target
         rule = None
@@ -1148,7 +1375,7 @@ class GenericBrowserAdapter:
         binding = digest(scope, prepared.observation_id, prepared.ref, prepared.operation,
                          prepared._parameters, doc, actual, essential_text(obs.text), controls,
                          detail.get("destination"))
-        return ActionIntent(operation, binding, rule, basic, detail)
+        return ActionIntent(operation, binding, rule, basic, self._secrets.data(detail))
 
     def reopen_intent(self, scope: str):
         from reflexmesh.runtime.action_approval import ActionIntent, digest
@@ -1158,9 +1385,9 @@ class GenericBrowserAdapter:
         return ActionIntent("navigate", digest(scope, "reopen", doc, essential_text(obs.text),
                                                sorted((str(i), self._signature(n), dict(n.attributes or {}))
                                                       for i, n in nodes.items())),
-                            None, False, {"operation": "navigate", "page": page, "destination": page,
+                            None, False, self._secrets.data({"operation": "navigate", "page": page, "destination": page,
                                           "task_id": self.task.task_id, "goal": self.task.goal, "target": "Reopen",
-                                          "reason": "reopen_may_have_effect"})
+                                          "reason": "reopen_may_have_effect"}))
 
     def execute_prepared(self, prepared: PreparedBrowserAction, action_id: int):
         if type(prepared) is not PreparedBrowserAction:
@@ -1175,13 +1402,32 @@ class GenericBrowserAdapter:
 
             if prepared._text is None or self._sink is None:
                 raise RuntimeStop("adapter_contract_unsupported")
-            return dispatch_text(self.backend, prepared._text, action_id, self._sink)
+            result = dispatch_text(self.backend, prepared._text, action_id, self._sink)
+            result.text = self._scrub(result.text)
+            return result
         if prepared._text is not None:
             raise RuntimeStop("adapter_contract_unsupported")
         params = dict(prepared._parameters)
         if prepared.action == "go_back":
             params = {}
-        return self.backend.execute(prepared.action, params)
+        # Explicit committed switch: use the frozen full target identity,
+        # not Browser Use's suffix-based lookup or auto-switch event.
+        switch = getattr(getattr(self.backend, "_session", None), "switch_approved", None)
+        if prepared.action == "switch_tab" and callable(switch):
+            from systemone_harness.environment import Result
+
+            self.backend._run(switch(prepared.target.tab_id))
+            return Result(text="Switched to the approved tab.")
+        result = self.backend.execute(prepared.action, params)
+        text = result.text
+        if callable(switch) and prepared.action == "click":
+            # Pinned Tools.click's automatic switch helper reports success
+            # even if its event was rejected (raise_if_any=False). Do not
+            # let the controller's history claim that a denied switch ran.
+            text = re.sub(r"Automatically switched to new tab(?: \(tab_id: [^)]*\))?\.",
+                          "A new tab may have opened; observe and switch explicitly.", text)
+        result.text = self._scrub(text)
+        return result
 
     def state_key(self, prepared: PreparedBrowserAction) -> str:
         """Identity of "this action on this page state", for the repeat check: the same target on
@@ -1202,5 +1448,5 @@ class GenericBrowserAdapter:
         the key: the same Save on the same order is the same operation however the page moved on."""
         parts = urlsplit(str(self.report.get("url") or ""))
         # The query can carry typed values (`?q=...`) and the journal keeps only paths: it goes in as a digest.
-        query = hashlib.sha256(parts.query.encode()).hexdigest()[:12] if parts.query else ""
+        query = hashlib.sha256(self._scrub(parts.query).encode()).hexdigest()[:12] if parts.query else ""
         return f"{action_identity(prepared)}@{parts.scheme}://{parts.netloc}{parts.path}?{query}"

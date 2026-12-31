@@ -44,7 +44,10 @@ def runtime(source: Path, dest: Path):
 def acceptance(stage):
     target = stage / "acceptance"
     (target / "tests").mkdir(parents=True)
-    for name in ("test_v06_browser_real.py", "v06_samples.py", "test_v06_session_safety.py", "test_v06_action_approval.py", "test_v06_browser_download.py"):
+    for name in ("test_v06_browser_real.py", "v06_samples.py", "test_v06_session_safety.py",
+                 "test_v06_action_approval.py", "test_v06_browser_download.py",
+                 "test_v06_harden_ipc.py", "test_v06_harden_chain.py",
+                 "test_v06_harden_browser_boundary.py"):
         shutil.copy2(ROOT / "tests" / name, target / "tests" / name)
     (target / "experiments" / "v06" / "site").mkdir(parents=True)
     shutil.copy2(ROOT / "experiments" / "v06" / "site" / "server.py",

@@ -373,7 +373,7 @@ def run_checks(bundle: Path, chrome: str, *, repeat=3):
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_bytes(proc.stdout + b"\n" + proc.stderr)
         raise WorkbenchError("Проверка не прошла (пропуски тоже считаются ошибкой). См. acceptance.log.")
-    return "Пройдено: локальные сценарии, подтверждения, сервис и 6 проверок подключения/выгрузки." if repeat == 3 else "Локальные проверки пройдены."
+    return "Пройдено: локальные сценарии, подтверждения, сервис и 9 проверок подключения/выгрузки." if repeat == 3 else "Локальные проверки пройдены."
 
 
 def wait_service(process, directory: Path):

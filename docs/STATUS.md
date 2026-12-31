@@ -325,3 +325,30 @@ was not run. Linux regression of the preceding 240 checks plus two new
 fresh-output tests: 242 collected, 140 passed, 102 skipped, zero failures.
 PowerShell, native installer, real providers and the portal remain untested;
 safe upgrade/migration is not implemented.
+
+## M3 Package A — runtime hardening candidate (2026-12-31)
+
+Follow-up over `feat/windows-build-acceptance` f66db49. Managed Browser Use
+session recovery and tab switches are fenced by explicit target authority;
+known task-secret representations are scrubbed before model-bound compiler
+and history output, with unsafe/foreign frame summaries withheld. This is
+not general PII filtering or an arbitrary website/network effect sandbox.
+Effective continuation budgets are cumulative and cannot increase; stale
+and competing revisions are refused without corrupting chain identity.
+A separate chain-finalization receipt allows inspection of retained
+downloads after verified detach without rewriting historical results or
+asserting server effects. CLI and IPC share strict JSON parsing, including
+duplicate keys, non-finite numbers, UTF-8 and payload limits.
+
+Targeted Linux regression with pinned SystemOneHarness and Browser Use:
+32 collected, 32 passed, no skips. Full source suite: 954 collected,
+836 passed, 113 skipped, 5 errors, zero assertion failures (211 s).
+All five errors are `test_v06_browser_service.Protocol` setup failures
+from the execution sandbox refusing AF_UNIX sockets (EPERM).
+Pinned backend boundary tests use simulated CDP; native Chromium, Windows
+installer/service/GUI and live model/portal acceptance were not run.
+The installed no-skip acceptance includes all three hardening modules
+and a real synthetic retained-export/cancel/inspect attachment scenario
+repeated with the other attachment gates. No readiness promotion.
+Package B (installer integrity, upgrades and clean-machine native acceptance)
+and real portal validation remain open.

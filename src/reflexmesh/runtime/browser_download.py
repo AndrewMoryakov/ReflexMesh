@@ -13,10 +13,16 @@ import math
 import os
 import re
 import stat
+import tempfile
 import time
 from pathlib import Path, PureWindowsPath
 
+from reflexmesh.contracts.browser import loads_strict
+from reflexmesh.contracts.task import ValidationError
+
 MAX_RESULT_BYTES = 16 * 1024 * 1024
+FINALIZATION_NAME = "chain-finalization.json"
+FINALIZATION_SCHEMA = "browser-chain-finalization/0.1"
 MAX_FILE_BYTES = 128 * 1024 * 1024
 PENDING_SUFFIXES = (".crdownload", ".part", ".tmp", ".download")
 
@@ -63,25 +69,97 @@ def _filename(name: str) -> str:
     return name
 
 
-def _run_download_dir(run_dir: Path):
-    _regular(run_dir, directory=True)
-    root = run_dir.resolve(strict=True)
-    path = root / "result.json"
+def _id(value) -> bool:
+    return type(value) is str and bool(re.fullmatch(r"[a-fA-F0-9]{32}", value))
+
+
+def _read_record(path: Path) -> dict:
     with _open_regular(path) as stream:
         raw = stream.read(MAX_RESULT_BYTES + 1)
     if len(raw) > MAX_RESULT_BYTES:
         raise DownloadEvidenceError("result_too_large")
     try:
-        result = json.loads(raw)
+        record = loads_strict(raw, max_bytes=MAX_RESULT_BYTES)
+    except ValidationError:
+        raise DownloadEvidenceError("invalid_result") from None
+    if type(record) is not dict:
+        raise DownloadEvidenceError("invalid_result")
+    return record
+
+
+def _check_download_folder(folder: Path, parent: Path) -> None:
+    if (not folder.is_absolute() or folder.parent != parent or
+            not folder.name.startswith("downloads-") or folder.name == "downloads-"):
+        raise DownloadEvidenceError("download_dir_outside_run")
+    _regular(folder, directory=True)
+    if folder.resolve(strict=True) != folder:
+        raise DownloadEvidenceError("unsafe_path")
+
+
+def write_chain_finalization(chain_dir: Path, chain: str, session: str, folder: Path,
+                             retained_attempts: tuple[str, ...], closing_attempt: str, reason: str) -> None:
+    """Atomic, separate, immutable detach evidence. Only the chain owner may call this
+    after positively verified detachment from a quiescent session. Not a task result.
+    """
+    _regular(chain_dir, directory=True)
+    root = chain_dir.resolve(strict=True)
+    if (not _id(chain) or not _id(session) or root.name != f"chain-{chain}" or not _id(closing_attempt) or
+            not retained_attempts or any(not _id(a) for a in retained_attempts) or
+            len(set(retained_attempts)) != len(retained_attempts)):
+        raise DownloadEvidenceError("invalid_finalization")
+    _check_download_folder(folder, root)
+    path = root / FINALIZATION_NAME
+    if path.exists() or path.is_symlink():
+        raise DownloadEvidenceError("finalization_exists")
+    receipt = {"schema_version": FINALIZATION_SCHEMA, "chain_id": chain, "session_id": session,
+               "status": "detached", "browser_owned": False, "download_scope": "chain",
+               "download_dir": str(folder), "retained_attempt_ids": list(retained_attempts),
+               "closing_attempt_id": closing_attempt, "reason": reason}
+    # The chain lock serializes writers. A reader must never see a partially
+    # written JSON receipt, even if the service dies during cleanup.
+    fd, partial = tempfile.mkstemp(prefix=".finalization-", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(receipt, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(partial, path)
+    finally:
+        if os.path.exists(partial):
+            os.unlink(partial)
+
+
+def _require_finalization(parent: Path, result: dict, folder: Path) -> None:
+    try:
+        receipt = _read_record(parent / FINALIZATION_NAME)
+    except FileNotFoundError:
+        raise DownloadEvidenceError("not_detached") from None
+    attempts = receipt.get("retained_attempt_ids")
+    if (receipt.get("schema_version") != FINALIZATION_SCHEMA or receipt.get("status") != "detached" or
+            receipt.get("browser_owned") is not False or receipt.get("download_scope") != "chain" or
+            receipt.get("chain_id") != result["chain_id"] or receipt.get("session_id") != result["session_id"] or
+            receipt.get("download_dir") != str(folder) or not _id(receipt.get("closing_attempt_id")) or
+            type(attempts) is not list or any(not _id(a) for a in attempts) or
+            len(set(attempts)) != len(attempts) or result["attempt_id"] not in attempts):
+        raise DownloadEvidenceError("not_detached")
+
+
+def _run_download_dir(run_dir: Path):
+    _regular(run_dir, directory=True)
+    root = run_dir.resolve(strict=True)
+    result = _read_record(root / "result.json")
+    try:
         cleanup = result["cleanup"]
         recorded = cleanup["download_dir"]
         attempt = result["attempt_id"]
         if (result["schema_version"] != "browser-result/0.1" or
-                result["components"]["session_mode"] != "attached" or
-                type(attempt) is not str or not re.fullmatch(r"[a-fA-F0-9]{32}", attempt) or
+                result["components"]["session_mode"] != "attached" or not _id(attempt) or
                 type(recorded) is not str):
             raise DownloadEvidenceError("not_attached_result")
-        if cleanup.get("browser_owned") is not False or cleanup.get("status") != "detached":
+        status = cleanup.get("status")
+        if (cleanup.get("browser_owned") is not False or status not in ("detached", "retained") or
+                cleanup.get("connection_quarantined") is True or
+                (result.get("watchdog") or {}).get("worker_stopped") is False):
             raise DownloadEvidenceError("not_detached")
         folder = Path(recorded)
         # A detached service attempt may point only to its own chain's direct
@@ -90,23 +168,21 @@ def _run_download_dir(run_dir: Path):
         if cleanup.get("download_scope") == "chain":
             chain = result.get("chain_id")
             session = cleanup.get("download_session_id")
-            if (type(chain) is not str or not re.fullmatch(r"[a-fA-F0-9]{32}", chain) or
-                    cleanup.get("download_chain_id") != chain or type(session) is not str or
-                    not re.fullmatch(r"[a-fA-F0-9]{32}", session) or result.get("session_id") != session or
-                    root.parent.name != f"chain-{chain}" or not re.fullmatch(r"attempt-[1-9][0-9]*", root.name)):
+            if (not _id(chain) or cleanup.get("download_chain_id") != chain or not _id(session) or
+                    result.get("session_id") != session or root.parent.name != f"chain-{chain}" or
+                    not re.fullmatch(r"attempt-[1-9][0-9]*", root.name)):
                 raise DownloadEvidenceError("download_dir_outside_run")
             parent = root.parent
             _regular(parent, directory=True)
         elif cleanup.get("download_scope") is not None:
             raise DownloadEvidenceError("download_dir_outside_run")
-        if (not folder.is_absolute() or folder.parent != parent or
-                not folder.name.startswith("downloads-") or folder.name == "downloads-"):
-            raise DownloadEvidenceError("download_dir_outside_run")
-        _regular(folder, directory=True)
-        if folder.resolve(strict=True) != folder:
-            raise DownloadEvidenceError("unsafe_path")
+        _check_download_folder(folder, parent)
+        if status == "retained":
+            if cleanup.get("download_scope") != "chain" or result.get("attempt_status") != "incomplete":
+                raise DownloadEvidenceError("not_detached")
+            _require_finalization(parent, result, folder)
         return folder, result
-    except (KeyError, TypeError, json.JSONDecodeError, UnicodeError, RecursionError):
+    except (KeyError, TypeError, AttributeError, RecursionError):
         raise DownloadEvidenceError("invalid_result") from None
 
 
@@ -183,6 +259,8 @@ def inspect_download(run_dir: Path, filename: str, *, sha256: str | None = None,
                                         **({"chain_id": result["chain_id"], "download_scope": "chain"}
                                            if result["cleanup"].get("download_scope") == "chain" else {}),
                                         "attempt_status": result.get("attempt_status"),
+                                        "detach_evidence": ("chain_finalization" if result["cleanup"]["status"] == "retained"
+                                                            else "attempt_cleanup"),
                                         "file_status": "observed_stable", "file": filename,
                                         "size_bytes": size, "sha256": actual_sha,
                                         "pdf_markers": ("present" if pdf_markers else "missing")

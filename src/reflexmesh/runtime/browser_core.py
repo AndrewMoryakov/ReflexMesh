@@ -31,7 +31,7 @@ import time
 import uuid
 from pathlib import Path
 
-from reflexmesh.contracts.browser import BrowserTask
+from reflexmesh.contracts.browser import BrowserTask, validate_json_payload
 from reflexmesh.contracts.task import ValidationError
 
 LEASE_SECONDS = 60.0
@@ -69,7 +69,7 @@ class TaskChain:
         self.chain_id = uuid.uuid4().hex
         self.session_id = uuid.uuid4().hex
         self.task = task
-        self.root_limits = task.limits
+        self.root_limits = task.limits  # original contract, not the effective allowance after revision
         self.started = time.monotonic()
         self.out_dir = out_dir / f"chain-{self.chain_id}" if out_dir is not None else None   # one folder per chain
         self.lease_seconds = lease_seconds
@@ -78,7 +78,10 @@ class TaskChain:
         self.handoffs_used = 0
         self.owner_epoch = 0
         self.attempts: list[str] = []
-        self.session = None                 # the GenericBrowserAdapter kept across a handoff
+        self.session = None                 # only an idle, quiescent GenericBrowserAdapter from a handoff
+        self._parked_attempt: str | None = None
+        self._retained_downloads: dict[str, Path] = {}
+        self._finalization_written = False
         self.carry: dict | None = None      # the repeat guard's memory (section 9: chain-scoped)
         self.actions: list[dict] = []       # every earlier attempt's action rows: the effect registry
         self.failed_constraints: dict = {}  # a confirmed constraint failure stays in the chain (section 11)
@@ -93,19 +96,87 @@ class TaskChain:
         self._generation = 0                # which token a lease timer belongs to
 
     # ── budget ──
+    @property
+    def effective_limits(self):
+        # Revisions can only narrow the total allowance from the original chain start.
+        return self.task.limits
+
     def deadline(self) -> float:
-        return self.started + self.root_limits.wall_seconds
+        return self.started + self.effective_limits.wall_seconds
 
     def remaining_limits(self):
-        r = self.root_limits
-        return dataclasses.replace(r, max_steps=max(0, r.max_steps - self.used["steps"]),
-                                   max_model_calls=max(0, r.max_model_calls - self.used["model_calls"]))
+        with self.lock:
+            r = self.effective_limits
+            return dataclasses.replace(r, max_steps=max(0, r.max_steps - self.used["steps"]),
+                                       max_model_calls=max(0, r.max_model_calls - self.used["model_calls"]),
+                                       max_handoffs=max(0, r.max_handoffs - self.handoffs_used))
 
     def remaining(self) -> dict:
-        limits = self.remaining_limits()
-        return {"steps": limits.max_steps, "model_calls": limits.max_model_calls,
-                "wall_seconds": round(max(0.0, self.deadline() - time.monotonic()), 3),
-                "handoffs": max(0, self.root_limits.max_handoffs - self.handoffs_used)}
+        with self.lock:
+            limits = self.remaining_limits()
+            return {"steps": limits.max_steps, "model_calls": limits.max_model_calls,
+                    "wall_seconds": round(max(0.0, self.deadline() - time.monotonic()), 3),
+                    "handoffs": limits.max_handoffs}
+
+    def continuation_budget(self, task: BrowserTask, *, active_usage=None, model_needed=False) -> str | None:
+        """Check prospective cumulative limits before consuming the current token."""
+        limits = task.limits
+        active_usage = active_usage or {}
+        if time.monotonic() >= self.started + limits.wall_seconds:
+            return "deadline"
+        if self.handoffs_used >= limits.max_handoffs:
+            return "handoff_limit"
+        if self.used["steps"] + active_usage.get("steps", 0) >= limits.max_steps:
+            return "step_limit"
+        calls = self.used["model_calls"] + active_usage.get("model_calls", 0)
+        if calls > limits.max_model_calls or (model_needed and calls == limits.max_model_calls):
+            return "model_call_limit"
+        return None
+
+    def take_session(self):
+        """Transfer only the parked adapter; a closed chain cannot silently create a replacement."""
+        from reflexmesh.runtime.runner import RuntimeStop
+        with self.lock:
+            if self.closed or (self.attempts and self.session is None):
+                raise RuntimeStop("cancel_requested" if self.closed else "attachment_changed")
+            session, self.session = self.session, None
+            self._parked_attempt = None
+            return session
+
+    def park_session(self, adapter, attempt_id: str) -> tuple[str, float]:
+        """Called only at an accepted quiescent handoff, under the chain lock."""
+        with self.lock:
+            if self.closed or self.session is not None:
+                raise RuntimeError("session_not_parkable")
+            self.session = adapter
+            self._parked_attempt = attempt_id
+            if (getattr(adapter, "attachment", None) is not None and
+                    getattr(adapter, "download_dir", None) is not None):
+                self._retained_downloads[attempt_id] = adapter.download_dir.resolve()
+            return self.issue_token(attempt_id)
+
+    def finalize_downloads(self, adapter, closing_attempt: str, reason: str) -> None:
+        """Publish a separate receipt only for a closed chain and a verified, idle detach."""
+        from reflexmesh.runtime.browser_download import write_chain_finalization
+        from reflexmesh.runtime.browser_download import DownloadEvidenceError
+        with self.lock:
+            if (not self.closed or self.session is not None or self._finalization_written or
+                    self.out_dir is None or not self._retained_downloads or adapter is None or
+                    getattr(adapter, "attachment", None) is None or
+                    getattr(adapter, "closed", False) is not True or
+                    getattr(adapter, "detach_verified", False) is not True or
+                    getattr(adapter, "_killed", True) is not False or
+                    getattr(adapter, "download_dir", None) is None):
+                return
+            folder = adapter.download_dir.resolve()
+            if any(path != folder for path in self._retained_downloads.values()):
+                return
+            try:
+                write_chain_finalization(self.out_dir, self.chain_id, self.session_id, folder,
+                                         tuple(self._retained_downloads), closing_attempt, reason)
+            except (OSError, DownloadEvidenceError):
+                return  # no valid receipt, hence no new evidence; never infer success
+            self._finalization_written = True
 
     def parent(self) -> str | None:
         return self.attempts[-1] if self.attempts else None
@@ -157,23 +228,30 @@ class TaskChain:
             assist, self.assist = self.assist, None
         if assist is not None:
             assist.assist_abandon("lease_expired")
-        self.close()
+        self.close("lease_expired")
 
-    def close(self) -> None:
+    def close(self, reason: str = "chain_closed") -> None:
         with self.lock:
             if self.closed:
                 return
             self.closed = True
-            self._token_hash = None
+            self._token_hash = self._token_attempt = None
             if self._timer is not None:
                 self._timer.cancel()
+                self._timer = None
             session, self.session = self.session, None
+            parked, self._parked_attempt = self._parked_attempt, None
             claimed, self.claimed = self.claimed, []
         if session is not None:
             try:
                 session.close()
             except Exception:
                 pass
+            else:
+                # The adapter was parked only after the previous attempt's gate was sealed
+                # and the worker had stopped. Active adapters never pass through here.
+                if parked is not None:
+                    self.finalize_downloads(session, parked, reason)
         for check in claimed:
             try:
                 check.release(timeout=1.0)
@@ -266,12 +344,20 @@ class BrowserCore:
         with self._admission_lock:
             if self._stopping or chain.closed:
                 chain.close()
-                return _error("service_stopping" if self._stopping else "chain_closed")
+                return _error("service_stopping" if self._stopping else "chain_closed",
+                              chain_id=chain.chain_id, session_id=chain.session_id, revision=task.revision)
             run = self._run(chain, task, self.action_provider)
             run.restart = restart
             self.running[chain.chain_id] = run
         try:
             return run.run()
+        except BaseException:
+            # An admitted continuation spent its token before preflight. If
+            # preflight or result persistence raises, release any parked
+            # session rather than leaving an unleased live connection.
+            run.cancel()
+            chain.close("attempt_error")
+            raise
         finally:
             with self._admission_lock:
                 self.running.pop(chain.chain_id, None)
@@ -284,8 +370,9 @@ class BrowserCore:
             for run in list(self.running.values()):
                 run.cancel()
             for chain in list(self.chains.values()):
-                if chain.assist is not None:
-                    chain.assist.cancel()
+                assist = chain.assist
+                if assist is not None:
+                    assist.cancel()
 
     def reserve_assist_call(self, attempt_id: str) -> bool:
         """Metered LLM assistance (section 12): one request of the assisting caller, reserved on the chain's model-call
@@ -294,24 +381,36 @@ class BrowserCore:
         only counts it (review of PR #15: the M5 assistant's calls were not counted)."""
         from reflexmesh.runtime.runner import RuntimeStop
 
-        chain = next((c for c in self.chains.values()
-                      if c.assist is not None and c.assist.attempt_id == attempt_id), None)
+        chain = next((c for c in list(self.chains.values())
+                      if getattr(c.assist, "attempt_id", None) == attempt_id), None)
         if chain is None:
             return False
-        try:
-            chain.assist.gate.reserve_call()
-        except RuntimeStop:
-            return False
-        chain.assist.journal.emit("assist_call_reserved")
-        return True
+        with chain.lock:
+            assist = chain.assist
+            if (chain.closed or assist is None or assist.attempt_id != attempt_id or
+                    chain._token_hash is None or chain._token_attempt != attempt_id):
+                return False
+            try:
+                assist.gate.reserve_call()
+            except RuntimeStop:
+                return False
+            assist.journal.emit("assist_call_reserved")
+            return True
 
     def resume(self, continuation: dict) -> dict:
         if self._stopping:
             return _error("service_stopping")
         if type(continuation) is not dict:
             return _error("invalid_continuation")
-        chain = next((c for c in self.chains.values() if c.parent() == continuation.get("parent_attempt_id") or
-                      (c.assist is not None and c.assist.attempt_id == continuation.get("parent_attempt_id"))), None)
+        try:
+            validate_json_payload(continuation)
+        except ValidationError:
+            return _error("invalid_continuation")
+        parent_id = continuation.get("parent_attempt_id")
+        if type(parent_id) is not str:
+            return _error("token_invalid")
+        chain = next((c for c in list(self.chains.values()) if c.parent() == parent_id or
+                      getattr(c.assist, "attempt_id", None) == parent_id), None)
         if chain is None:
             return _error("token_invalid")
         operation, mode = continuation.get("operation"), continuation.get("mode")
@@ -326,55 +425,75 @@ class BrowserCore:
             # A selected decision provider is not consent for an arbitrary assisting caller.
             if mode == "llm":
                 return _error("attached_model_observations_not_authorized")
-        assisting = chain.assist
-        if operation in ("step", "return_to_jev", "stop") and assisting is None:
-            return _error("not_assisting")
-        if operation == "start" and assisting is not None:
-            return _error("assisting")
-        task = chain.task
-        if operation == "start" and continuation.get("task") is not None:
-            try:
-                task = BrowserTask.from_dict(continuation["task"])
-            except (ValidationError, ValueError, TypeError):
-                return _error("invalid_revision")
-            reason = accept_revision(chain.task, task)
-            if reason:
-                return _error("revision_refused", reason=reason)
-        if self.attachment is not None and self.attachment.grant is not None:
-            problem = self.attachment.grant.check(task)
+        # The task revision, effective budget, owner epoch and token consumption are one
+        # transition. A competing resume/cancel cannot apply a stale revision to a newer owner.
+        with chain.lock:
+            assisting = chain.assist
+            if operation in ("step", "return_to_jev", "stop") and assisting is None:
+                return _error("not_assisting")
+            if operation == "start" and assisting is not None:
+                return _error("assisting")
+            task = chain.task
+            if operation == "start" and continuation.get("task") is not None:
+                try:
+                    task = BrowserTask.from_dict(continuation["task"])
+                except (ValidationError, ValueError, TypeError):
+                    return _error("invalid_revision")
+                reason = accept_revision(chain.task, task)
+                if reason:
+                    return _error("revision_refused", reason=reason)
+            if self.attachment is not None and self.attachment.grant is not None:
+                problem = self.attachment.grant.check(task)
+                if problem:
+                    return _error(problem)
+            if operation == "start" and chain.session is None:
+                return _error("session_closed")
+            if operation == "start" and mode not in ("jev", "llm"):
+                return _error("invalid_continuation")
+            if operation in ("start", "return_to_jev"):
+                active_usage = None
+                if operation == "return_to_jev":
+                    try:
+                        active_usage = assisting.gate.snapshot()
+                    except Exception:
+                        return _error("budget_unavailable")
+                problem = chain.continuation_budget(
+                    task, active_usage=active_usage,
+                    model_needed=(mode != "llm" or operation == "return_to_jev")
+                    and self.action_provider in ("jev", "laya", "chat"))
+                if problem:
+                    return _error(problem)
+            problem = chain.redeem(continuation.get("token"), continuation.get("parent_attempt_id"),
+                                   new_owner=operation == "start")
             if problem:
                 return _error(problem)
-        if operation in ("start", "return_to_jev") and chain.handoffs_used >= chain.root_limits.max_handoffs:
-            return _error("handoff_limit")
-        if operation == "start" and chain.session is None:
-            # Never a fresh browser in disguise: the continuation is in the same session or not at all.
-            return _error("session_closed")
-        if operation == "start" and mode not in ("jev", "llm"):
-            return _error("invalid_continuation")
-        problem = chain.redeem(continuation.get("token"), continuation.get("parent_attempt_id"),
-                               new_owner=operation == "start")
-        if problem:
-            return _error(problem)
+            if operation == "start":
+                chain.task = task
+                chain.handoffs_used += 1
         if operation == "step":
             return assisting.assist_step(continuation.get("proposal"))
         if operation == "stop":
-            chain.assist = None
             return assisting.assist_end("assistance_stopped")
         if operation == "return_to_jev":
-            chain.assist = None
             handed = assisting.assist_end("assistance_returned")
             if handed.get("attempt_status") != "incomplete" or chain.session is None:
                 return handed
             # The return is a handoff of its own (section 10): it spends one and starts a Jev attempt.
-            problem = chain.redeem(handed["handoff"]["continuation"]["token"], handed["attempt_id"])
-            if problem:
-                return _error(problem)
-            chain.handoffs_used += 1
+            if not (handed.get("handoff") or {}).get("continuation", {}).get("allowed"):
+                return handed
+            with chain.lock:
+                # The assisted attempt was just recorded. Re-check the actual
+                # remaining allowance before redeeming its fresh transfer token.
+                problem = chain.continuation_budget(chain.task,
+                                                    model_needed=self.action_provider in ("jev", "laya", "chat"))
+                if problem:
+                    return handed  # keep the new handoff token (or terminal reason), not an orphaned session
+                problem = chain.redeem(handed["handoff"]["continuation"]["token"], handed["attempt_id"])
+                if problem:
+                    return _error(problem)
+                chain.handoffs_used += 1
             return self._attempt(chain, chain.task)
         # start
-        chain.handoffs_used += 1
-        if task is not chain.task:
-            chain.task = task
         if mode == "llm":
             with self._admission_lock:
                 if self._stopping or chain.closed:
@@ -382,7 +501,15 @@ class BrowserCore:
                 run = self._run(chain, task, "llm")
                 run.restart = restart
                 chain.assist = run
-            return run.start_assist()
+            try:
+                return run.start_assist()
+            except BaseException:
+                run.cancel()
+                with chain.lock:
+                    if chain.assist is run:
+                        chain.assist = None
+                chain.close("attempt_error")
+                raise
         return self._attempt(chain, task, restart)
 
     def cancel(self, chain_id: str) -> dict:
@@ -393,13 +520,21 @@ class BrowserCore:
             run = self.running.get(chain_id)
             if run is not None:
                 run.cancel()
-            assist = chain.assist
-            chain.assist = None
-            if assist is not None:
-                assist.cancel()
-            # Serialize chain closure against the next _attempt registration.
-            chain.close()
-        if assist is not None and getattr(assist, "gate", None) is not None:
+            with chain.lock:
+                assist = chain.assist
+                # Only a waiting, leased assistance may be finalized by the
+                # cancelling thread. A consumed token means a step/end is
+                # already in progress; its caller owns the terminal result.
+                waiting = (assist is not None and chain._token_hash is not None and
+                           chain._token_attempt == assist.attempt_id)
+                if assist is not None:
+                    assist.cancel()
+                    if waiting:
+                        chain.assist = None
+                        chain._token_hash = chain._token_attempt = None
+                # Serialize chain closure against the next _attempt registration.
+                chain.close("cancel_requested")
+        if waiting and getattr(assist, "gate", None) is not None:
             assist.assist_abandon("cancel_requested")
         return {"chain_id": chain_id, "accepted": True}
 

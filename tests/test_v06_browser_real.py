@@ -304,6 +304,72 @@ class GenericPath(BrowserCase):
         self.assertEqual(evidence["document_identity"], "unknown")  # fixture oracle, not runtime, knows the document
         self.assertEqual(next(r for r in result["verification"] if r["id"] == "runtime.ownership")["status"], "unknown")
 
+    def test_retained_attached_export_is_inspectable_after_chain_cancel(self):
+        """Native gate: a real synthetic export, same-session handoff and confirmed detach.
+
+        No external account or model; the original incomplete result must remain immutable.
+        """
+        import hashlib
+        from reflexmesh.runtime.action_approval import ApprovalBroker
+        from reflexmesh.runtime.browser_attachment import BrowserAttachment, SessionGrant
+        from reflexmesh.runtime.browser_core import BrowserCore
+        from reflexmesh.runtime.browser_download import DownloadEvidenceError, inspect_download
+
+        process, sentinel, original = self._operator_browser("/documents/fixture-login", "/documents")
+        task = self.task(start="/must-not-navigate", goal="Download the synthetic statement, then hand off.",
+                         permissions=["click", "wait"])
+        grant = SessionGrant(frozenset({self.origin}), task.permissions, original.resolve({self.origin}),
+                             time.monotonic() + 180)
+        attachment = BrowserAttachment(original.endpoint, original.target_id, grant=grant)
+        provider = label_script([{"action": "click", "element": "Скачать выписку ИЛС"}, {"action": "escalate"}])
+        folder = Path(self.out.name) / "chains"
+        broker = ApprovalBroker("ask", "a" * 64)
+        core = BrowserCore(chrome=None, provider_factory=lambda: (provider, "script:label", None),
+                           action_provider="script", out_dir=folder, attachment=attachment, approvals=broker)
+        self.addCleanup(core.close)
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(core.execute, task)
+            approved = set()
+            try:
+                until = time.monotonic() + 85
+                while not future.done() and time.monotonic() < until:
+                    for request in broker.operator_status()["pending"]:
+                        if request["id"] in approved:
+                            continue
+                        self.assertFalse(approved, "unexpected second export approval")
+                        self.assertEqual(request["operation"], "click")
+                        self.assertNotIn("/documents/export/statement", [r["path"] for r in SITE.REQUESTS])
+                        self.assertTrue(broker.decide(request["id"], "once"))
+                        approved.add(request["id"])
+                    time.sleep(.05)
+                self.assertTrue(future.done(), "attached handoff did not return")
+                result = future.result()
+                self.assertEqual(len(approved), 1, result)
+            finally:
+                if not future.done():
+                    core.stop_admission()
+                    for chain_id in list(core.chains):
+                        core.cancel(chain_id)
+        self.assertEqual(result["attempt_status"], "incomplete", result)
+        self.assertEqual(result["cleanup"]["status"], "retained", result)
+        self.assertTrue(result["handoff"]["continuation"]["allowed"])
+        attempt = folder / ("chain-" + result["chain_id"]) / "attempt-1"
+        original_bytes = (attempt / "result.json").read_bytes()
+        with self.assertRaisesRegex(DownloadEvidenceError, "not_detached"):
+            inspect_download(attempt, "fixture-statement.pdf", wait_seconds=.3)
+        self.assertTrue(core.cancel(result["chain_id"])["accepted"])
+        evidence = inspect_download(attempt, "fixture-statement.pdf",
+                                    sha256=hashlib.sha256(SITE.statement_pdf()).hexdigest())
+        self.assertEqual(evidence["detach_evidence"], "chain_finalization", evidence)
+        self.assertEqual(evidence["expected_sha256_match"], "pass", evidence)
+        self.assertEqual(evidence["attempt_status"], "incomplete")
+        self.assertEqual(evidence["document_identity"], "unknown")
+        self.assertEqual((attempt / "result.json").read_bytes(), original_bytes)
+        self.assertEqual([r["path"] for r in SITE.REQUESTS].count("/documents/export/statement"), 1)
+        self.assertIsNone(process.poll())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep me")
+        self.assertIsNotNone(attachment.resolve({self.origin}))
+
     def anchored(self, **changes):
         """The demo task with the anchor V0.6 section 11 describes: a slot holding the order's own title."""
         data = task_dict(start_url=self.origin + "/orders", allowed_origins=[self.origin], **changes)

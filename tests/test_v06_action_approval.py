@@ -2,6 +2,7 @@
 import asyncio
 import multiprocessing as mp
 import threading
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -231,8 +232,9 @@ class Control(unittest.TestCase):
 class Classification(unittest.TestCase):
     def build(self, *, href="/catalog", tag="a", role="link", name="Catalog", attrs=None, operation="click"):
         task = BrowserTask.from_dict(task_dict())
-        a = object.__new__(GenericBrowserAdapter)
-        a.task, a._allowed, a.attachment = task, frozenset({ORIGIN}), None
+        profile = tempfile.TemporaryDirectory()
+        self.addCleanup(profile.cleanup)
+        a = GenericBrowserAdapter(task, chrome=None, profile_dir=profile.name)
         a.report = {"url": ORIGIN + "/orders", "observation_id": 1}
         a._doc = {"url": a.report["url"], "loader_id": "loader", "frame_id": "frame", "target_id": "tab",
                   "frames": {}, "previous_url": None}
