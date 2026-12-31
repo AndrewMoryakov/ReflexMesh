@@ -17,9 +17,30 @@ class WindowsPackaging(unittest.TestCase):
             stage = Path(tmp)
             build.acceptance(stage)
             for name in ("test_v06_harden_ipc.py", "test_v06_harden_chain.py",
-                         "test_v06_harden_browser_boundary.py"):
+                         "test_v06_harden_browser_boundary.py", "test_windows_bundle_integrity.py"):
                 self.assertEqual((stage / "acceptance" / "tests" / name).read_bytes(),
                                  (build.ROOT / "tests" / name).read_bytes())
+
+    def test_strip_generated_bytecode_before_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            (stage / "mod.py").write_text("value = 1", encoding="utf-8")
+            (stage / "mod.pyc").write_bytes(b"cache")
+            cache = stage / "__pycache__"
+            cache.mkdir()
+            (cache / "mod.cpython-313.opt-1.pyc").write_bytes(b"cache")
+            build.strip_bytecode(stage)
+            self.assertEqual(list(stage.iterdir()), [stage / "mod.py"])
+            self.assertEqual((stage / "mod.py").read_text(encoding="utf-8"), "value = 1")
+
+    def test_bytecode_without_source_fails_build_not_silent_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            orphan = stage / "orphan.pyc"
+            orphan.write_bytes(b"bytecode only")
+            with self.assertRaises(RuntimeError):
+                build.strip_bytecode(stage)
+            self.assertTrue(orphan.is_file())
 
     def test_default_builds_cannot_reuse_previous_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,9 +1,12 @@
 """Device acceptance using the existing real browser tests, not a second demo runtime."""
 import argparse
+import os
 import sys
 import unittest
 from pathlib import Path
 
+# Child Python processes must not mutate the installed payload.
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 TESTS = Path(__file__).resolve().parent / "tests"
 sys.path.insert(0, str(TESTS))
 DEMO = "test_v06_browser_real.GenericPath.test_completed_needs_every_criterion_constraint_and_effect"
@@ -45,6 +48,7 @@ HARDENING = [
     "test_v06_harden_ipc",
     "test_v06_harden_chain",
     "test_v06_harden_browser_boundary",
+    "test_windows_bundle_integrity",
 ]
 
 

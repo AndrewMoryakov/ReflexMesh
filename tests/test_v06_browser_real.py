@@ -465,7 +465,7 @@ class GenericPath(BrowserCase):
         import reflexmesh.runtime.browser_run as module
 
         real = module.processes_using
-        stuck = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        stuck = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(60)"])
         self.addCleanup(stuck.wait)
         self.addCleanup(stuck.kill)
 
@@ -493,7 +493,7 @@ class GenericPath(BrowserCase):
         def attach(calls, provider):
             if calls == 1 and not holder:
                 port = self.run_.adapter.session["port"]
-                holder.append(subprocess.Popen([sys.executable, "-c",
+                holder.append(subprocess.Popen([sys.executable, "-B", "-c",
                     f"import socket,time; s=socket.create_connection(('127.0.0.1',{port})); time.sleep(60)"]))
                 time.sleep(0.5)
 
@@ -637,7 +637,7 @@ class GenericPath(BrowserCase):
         directory = Path(self.out.name)
         (directory / "task.json").write_text(json.dumps(data, ensure_ascii=False), "utf-8")
         (directory / "script.json").write_text(json.dumps(HAPPY_PATH, ensure_ascii=False), "utf-8")
-        command = [sys.executable, "-m", "reflexmesh", "browser", "run", "--input", str(directory / "task.json"),
+        command = [sys.executable, "-B", "-m", "reflexmesh", "browser", "run", "--input", str(directory / "task.json"),
                    "--output-dir", str(directory / "cli"), "--action-provider", "script",
                    "--script", str(directory / "script.json"), "--chrome", CHROME]
         if not SANDBOX:

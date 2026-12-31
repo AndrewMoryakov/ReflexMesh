@@ -73,6 +73,13 @@ consistent refusal identity, chain finalization evidence for retained downloads
 and strict shared JSON admission. See [STATUS](docs/STATUS.md) for proof and
 limitations; this does not certify real accounts or native installation.
 
+Package B adds an immutable payload inventory and a build-side manifest anchor,
+rejects in-place replacement or unsafe program directories, and extends
+native acceptance to reinstall with retained DPAPI settings, durable operation
+identity and synthetic documents. Clean-machine and real upgrade evidence
+remain pending; the preview uses explicit uninstall then verified install,
+not automatic migration.
+
 ## In plain words
 
 ### The problem

@@ -97,7 +97,8 @@ def child_env(api_key="", *, base=None):
                            "REFLEXMESH_CHROME_NO_SANDBOX", "REFLEXMESH_CHROME",
                            "BROWSER_USE_API_KEY", "PYTHONPATH", "PYTHONHOME"}:
             del env[name]
-    env.update(ANONYMIZED_TELEMETRY="false", BROWSER_USE_CLOUD_SYNC="false", PYTHONIOENCODING="utf-8")
+    env.update(ANONYMIZED_TELEMETRY="false", BROWSER_USE_CLOUD_SYNC="false", PYTHONIOENCODING="utf-8",
+               PYTHONDONTWRITEBYTECODE="1")
     if api_key:
         env["OPENROUTER_API_KEY"] = api_key
     return env
@@ -264,7 +265,7 @@ def launch_browser(chrome: str, profile: Path):
 
 def service_args(settings: Settings, directory: Path, *, attachment=None, ledger=None, approval_mode="ask"):
     settings.validated()
-    args = [str(console_python()), "-I", "-m", "reflexmesh", "browser", "serve",
+    args = [str(console_python()), "-I", "-B", "-m", "reflexmesh", "browser", "serve",
             "--socket", str(directory / "service.addr"), "--state-dir", str(directory)]
     args += settings.provider_args()
     if approval_mode not in ("ask", "basic"):
@@ -289,7 +290,7 @@ def service_args(settings: Settings, directory: Path, *, attachment=None, ledger
 
 
 def cli_request(directory: Path, operation: str, *, raw=None, chain_id=None, timeout=20):
-    args = [str(console_python()), "-I", "-m", "reflexmesh", "browser", operation,
+    args = [str(console_python()), "-I", "-B", "-m", "reflexmesh", "browser", operation,
             "--socket", str(directory / "service.addr")]
     if raw is not None:
         args += ["--input", "-"]
@@ -358,13 +359,28 @@ def task_preview(path: Path):
     return raw, task
 
 
-def run_checks(bundle: Path, chrome: str, *, repeat=3):
+def verify_installation(bundle: Path, *, expected_manifest_sha256=None):
+    """Check all immutable package files before launching a managed runtime.
+
+    This is a local consistency check; the verifier itself is installed code.
+    The independent installer acceptance anchors it to the build-side digest.
+    """
+    from .bundle_integrity import verify_bundle
+    try:
+        return verify_bundle(bundle, expected_manifest_sha256=expected_manifest_sha256, installed=True)
+    except (OSError, ValueError):
+        raise WorkbenchError("Нарушена целостность комплекта ReflexMesh. "
+                             "Установите проверенную сборку заново; данные не удаляйте.") from None
+
+
+def run_checks(bundle: Path, chrome: str, *, repeat=3, expected_manifest_sha256=None):
+    identity = verify_installation(bundle, expected_manifest_sha256=expected_manifest_sha256)
     runner = bundle / "acceptance" / "run_checks.py"
     if not runner.is_file():
         raise WorkbenchError("В комплекте нет acceptance runner.")
     env = child_env()
     env["REFLEXMESH_CHROME"] = chrome
-    proc = subprocess.run([str(console_python()), "-I", str(runner), "--repeat", str(repeat)],
+    proc = subprocess.run([str(console_python()), "-I", "-B", str(runner), "--repeat", str(repeat)],
                           env=env, stdin=subprocess.DEVNULL, capture_output=True,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode:
@@ -373,7 +389,8 @@ def run_checks(bundle: Path, chrome: str, *, repeat=3):
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_bytes(proc.stdout + b"\n" + proc.stderr)
         raise WorkbenchError("Проверка не прошла (пропуски тоже считаются ошибкой). См. acceptance.log.")
-    return "Пройдено: локальные сценарии, подтверждения, сервис и 9 проверок подключения/выгрузки." if repeat == 3 else "Локальные проверки пройдены."
+    verify_installation(bundle, expected_manifest_sha256=identity["manifest_sha256"])
+    return "Пройдено: целостность, локальные сценарии, подтверждения, сервис и 9 проверок подключения/выгрузки." if repeat == 3 else "Локальные проверки пройдены."
 
 
 def wait_service(process, directory: Path):
@@ -412,14 +429,22 @@ def record_checks(marker: Path, bundle: Path, chrome: str, identity):
     if identity is None or acceptance_identity(bundle, chrome) != identity:
         raise WorkbenchError("Сборка или браузер изменились во время проверки.")
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(json.dumps(identity), encoding="utf-8")
+    import tempfile
+    fd, temp = tempfile.mkstemp(dir=marker.parent, prefix="acceptance-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(identity, stream)
+        os.replace(temp, marker)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 def run_model_demo(bundle: Path, directory: Path, settings: Settings, key: str):
+    verify_installation(bundle)
     runner = bundle / "acceptance" / "run_model_demo.py"
     if not runner.is_file():
         raise WorkbenchError("Демонстрационный сценарий не входит в эту сборку.")
-    result = subprocess.run([str(console_python()), "-I", str(runner), "--output-dir", str(directory),
+    result = subprocess.run([str(console_python()), "-I", "-B", str(runner), "--output-dir", str(directory),
                              "--chrome", settings.chrome, *settings.provider_args()], env=child_env(key),
                             stdin=subprocess.DEVNULL, capture_output=True,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

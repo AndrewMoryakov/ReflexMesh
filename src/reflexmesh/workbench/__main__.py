@@ -84,7 +84,14 @@ class Workbench:
         self.remember = tk.BooleanVar(value=remember)
         self.model = tk.StringVar(value=settings.model)
         self.endpoint = tk.StringVar(value=settings.endpoint)
-        self.chrome = tk.StringVar(value=settings.chrome or default.chrome)
+        # Reinstall may remove the bundled Chromium path saved by an older build.
+        # Keep provider/key settings, propose the detected new browser for review.
+        selected_chrome = settings.chrome
+        if not selected_chrome or not Path(selected_chrome).is_file():
+            if selected_chrome:
+                warning = warning or "Прежний браузер недоступен. Проверьте новый путь и повторите локальную приёмку."
+            selected_chrome = default.chrome
+        self.chrome = tk.StringVar(value=selected_chrome)
         self.consent = tk.BooleanVar(value=False)
         self.approval_mode = tk.StringVar(value="Спрашивать")
         self.approval_message = tk.StringVar(value="Сервис остановлен.")
@@ -457,7 +464,7 @@ class Workbench:
 
     def _check_label(self):
         ok = core.checks_passed(self.marker, self.bundle, self.chrome.get())
-        self.check_message.set("✓ Локальная приёмка пройдена для этой сборки и браузера." if ok else
+        self.check_message.set("✓ Есть локальная приёмка для этой сборки и браузера. Целостность проверяется перед запуском." if ok else
                                "Приёмка ещё не пройдена. Подключение авторизованных вкладок закрыто до проверки.")
 
     def _buttons(self):
@@ -544,7 +551,10 @@ class Workbench:
 
     def test_key(self):
         key = self.key.get().strip()
-        self._work("setup", "Проверяем ключ…", lambda: core.check_key(key))
+        def run():
+            core.verify_installation(self.bundle)
+            return core.check_key(key)
+        self._work("setup", "Проверяем целостность и ключ…", run)
 
     def demo(self):
         try:
@@ -569,7 +579,9 @@ class Workbench:
         def run():
             self.marker.unlink(missing_ok=True)
             identity = core.acceptance_identity(self.bundle, chrome)
-            result = core.run_checks(self.bundle, chrome)
+            if identity is None:
+                raise core.WorkbenchError("Отсутствует манифест сборки.")
+            result = core.run_checks(self.bundle, chrome, expected_manifest_sha256=identity["build"])
             core.record_checks(self.marker, self.bundle, chrome, identity)
             return result
         def done(result):
@@ -584,6 +596,7 @@ class Workbench:
             messagebox.showwarning("Браузер", str(exc))
             return
         def run():
+            core.verify_installation(self.bundle)
             core.launch_browser(chrome, self.profile)
             return "Браузер открыт или уже запущен. Перейдите на сайт и нажмите «Проверить вкладку»."
         self._work("service", "Открываем выделенный браузер…", run)
@@ -637,6 +650,14 @@ class Workbench:
         self.operator_key = operator_key
         self.approval_seen.clear()
         def run():
+            # Hash in the worker, not during UI redraw/typeahead. A cached receipt
+            # alone never authorizes a changed installed package.
+            verified = core.verify_installation(self.bundle)
+            if attach:
+                current = core.acceptance_identity(self.bundle, settings.chrome)
+                if (not current or current["build"] != verified["manifest_sha256"]
+                        or not core.checks_passed(self.marker, self.bundle, settings.chrome)):
+                    raise core.WorkbenchError("Сборка или браузер изменились. Повторите локальную приёмку.")
             attachment = None
             if attach:
                 attachment, origin = core.select_tab(self.profile, True)
@@ -667,7 +688,7 @@ class Workbench:
 
     def copy_agent(self):
         path = self.directory / "service.addr"
-        stem = f'& "{core.console_python()}" -I -m reflexmesh browser'
+        stem = f'& "{core.console_python()}" -I -B -m reflexmesh browser'
         text = f"ReflexMesh browser-task/0.1. Use the same Windows account.\n{stem} status --socket \"{path}\"\n{stem} submit --socket \"{path}\" --input task.json\n{stem} resume --socket \"{path}\" --input continuation.json\nSet a realistic bounded wall_seconds including operator review time (each prompt expires within 120s). Use a unique stable task_id per logical operation. A duplicate is refused even after restart. Attached tasks must use only the operator-approved origin/permissions; external LLM assistance is disabled. Operator approvals are shown only in Workbench; wait for the operator. Use actual result and continuation token; never retry an uncertain effect."
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
