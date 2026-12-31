@@ -34,7 +34,7 @@ def run():
             task["start_url"], task["allowed_origins"] = origin + "/orders", [origin]
             checks = directory / "checks.json"
             checks.write_text(json.dumps({"checks": {"order_desk.note_saved_once": {"kind": "order_desk", "url": origin}}}), encoding="utf-8")
-            args = [str(core.console_python()), "-I", "-m", "reflexmesh", "browser", "serve",
+            args = [str(core.console_python()), "-I", "-B", "-m", "reflexmesh", "browser", "serve",
                     "--socket", str(directory / "service.addr"), "--state-dir", str(directory),
                     "--action-provider", "script", "--script", str(taskpath / "order-note.script.json"),
                     "--checks", str(checks), "--chrome", chrome, "--approval-mode", "ask"]

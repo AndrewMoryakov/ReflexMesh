@@ -149,10 +149,10 @@ class WindowsJobAcceptance(unittest.TestCase):
             # Child runs no work until explicitly released; equivalent to serve --wait-supervisor.
             script = ("import sys, subprocess, time; from pathlib import Path; "
                       "assert sys.stdin.readline() == 'start\\n'; "
-                      "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(120)']); "
+                      "p=subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(120)']); "
                       "Path(sys.argv[1]).write_text(str(p.pid)); time.sleep(120)")
             job = WindowsJob()
-            proc = subprocess.Popen([sys.executable, "-c", script, str(output)], stdin=subprocess.PIPE)
+            proc = subprocess.Popen([sys.executable, "-B", "-c", script, str(output)], stdin=subprocess.PIPE)
             child = None
             try:
                 job.assign(proc.pid)

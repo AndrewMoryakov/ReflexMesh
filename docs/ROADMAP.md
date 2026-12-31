@@ -167,6 +167,9 @@ see STATUS. The old Windows Agent branch is frozen, not a second product path.
 
 Runtime hardening (package A, 2026-12-31) addresses the review findings at the
 shared browser/model, task-chain, download-evidence and IPC boundaries.
-Package B is the Windows product-readiness gate (installed build integrity,
-safe upgrade/reinstall, real Chromium/Windows acceptance); package C is the
-limited operator portal pilot. Do not start C from a source-only green result.
+Package B adds whole-bundle immutable inventory, manifest-anchored independent
+installed verification, clean-replacement refusal/preservation policy and
+strict native reinstall/clean-host gates. Source implementation does not
+certify a native EXE; automatic schema migration is not part of this preview.
+Package C is the limited operator portal pilot. Do not start C from a
+source-only green result.

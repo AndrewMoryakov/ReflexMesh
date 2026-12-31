@@ -24,10 +24,14 @@ access; experimental Laya requires its already running local server.
    held in memory only. Browser Use telemetry and cloud sync are disabled
    in workbench children. No automatic inference, login or browser startup
    is performed by the installer.
-3. **Проверить установку** runs the existing verified demo, installed session service smoke and the two
-   real-browser attachment tests three times, plus admission and native Windows Job Object gates. Any skipped or failed test
-   fails the gate. A pass is bound to the build manifest and selected browser
-   executable identity; changing either requires a new pass. The bundled
+3. **Проверить установку** checks the complete immutable bundle before and
+   after the existing verified demo, installed session service smoke and the
+   three real-browser attachment tests three times, plus admission and native
+   Windows Job Object gates. Any skipped or failed test fails the gate.
+   A pass is bound to the build's payload manifest and selected browser
+   executable identity; changing either requires a new pass. Workbench
+   rechecks payload integrity in a background worker before a managed service
+   start, browser launch or model demo; an old receipt alone is not sufficient. The bundled
    Chromium is a fallback; prefer a current installed Chrome/Edge.
 4. In **Браузер и сервис**, launch a fresh headed service, or use
    **Открытая сессия** after the local gate: open a dedicated browser, log
@@ -100,8 +104,37 @@ remain subject to native acceptance. Session address files are protected
 by the existing service (same-user ACL; do not share them). Settings,
 operator browser profile, traces and documents remain after uninstall;
 they may be private. Stop the service and close the operator browser
-before updating/uninstalling the preview. No automatic upgrade or migration
-is promised. Do not mix the files of different preview builds in one folder.
+before updating/uninstalling the preview.
+
+## Safe replacement of an existing preview
+
+The installer refuses registered legacy/current installations, nonempty
+destinations, protected system/data paths, aliases and reparse points. It
+does not silently uninstall, close a running application or merge runtime
+files. The supported preview update flow is intentionally a clean replacement:
+
+1. Keep the previous **verified** installer and its metadata for rollback.
+   Stop the service and close Workbench and the dedicated operator browser.
+2. Back up the entire local data directory (including `requests.sqlite3`) to
+   private storage. DPAPI-encrypted keys are usable only in their original
+   Windows user context. Do not send this backup to a cloud decision provider.
+3. Uninstall the old program using Windows Settings → Apps → Installed apps.
+   The package must not uninstall the data directory. Do not delete the ledger
+   or retry an uncertain task.
+4. Run the new verified EXE in a clean program directory, then run
+   **Проверить установку** again. The saved model/key settings remain; if a
+   previously bundled browser path no longer exists, Workbench proposes an
+   available browser for review. Review it before starting a service.
+
+If installation fails, do not mix program files or overwrite newer business
+state with an old ledger backup. Keep data and reconcile uncertain tasks; a
+known compatible prior installer can be used after removing the failed
+program installation. Automatic schema migration, automatic cross-version
+rollback and side-by-side runtime compatibility are **not implemented**.
+The replacement policy is fail-closed and intentionally requires the user
+to uninstall explicitly. It is not a defense against arbitrary same-user
+processes changing files during setup or execution. Standalone CLI processes
+outside Workbench must also be stopped by the operator.
 
 ## Building on a developer machine
 
@@ -124,50 +157,87 @@ powershell -ExecutionPolicy Bypass -File packaging/windows/build-local.ps1 -Inst
 The helper builds, installs into a disposable location, runs the same
 installed acceptance as CI, then uninstalls the test instance. It refuses
 to overwrite an existing ReflexMesh installation. If one already exists,
-use a clean Windows test account/machine. `-SkipInstalledAcceptance` is only
+use a disposable clean Windows test account/machine without existing
+ReflexMesh data (even if no app is installed). `-SkipInstalledAcceptance` is only
 for generating an unaccepted candidate. The end user runs only the resulting
 EXE; developer prerequisites are not installed on the end user's behalf.
 
 The build pulls dependencies on the **build host**, copies the full runtime
 (excluding its original site-packages), installs pinned upstream Git
 commits, verifies dependency consistency and installed VCS metadata, bundles
-Chromium, stages the existing synthetic tests, writes a version manifest and
-compiles the offline installer. The dependency resolver chooses transitive
+Chromium, stages the existing synthetic tests, removes generated Python
+bytecode and creates a strict SHA-256 inventory of every immutable file and
+directory. The manifest anchors that inventory and records package versions,
+so even a same-commit rebuild with different payload bytes has a different
+identity. The bundle launcher and managed children disable bytecode writes
+(`-B`); arbitrary modifications or added files fail integrity verification.
+The build then compiles the offline installer. The dependency resolver chooses transitive
 versions at build time; they are recorded in the manifest, not yet in a
 rebuild lock. Upstream distribution license files travel with the packages.
 The build script refuses a dirty checkout or non-Windows/non-x64 runtime.
 Each build gets a new `dist/windows-*/` directory (or an explicit, not-yet-existing
-`--output-dir`). It contains `ReflexMesh-Setup-<commit>-x64.exe`, `.exe.sha256`
-and the staged runtime; distribute only the installer and its metadata. A
+`--output-dir`). It contains `ReflexMesh-Setup-<commit>-x64.exe`, `.exe.sha256`,
+`.exe.manifest.sha256` (the exact manifest digest) and the staged runtime;
+distribute only the installer and its metadata. A
 repeat build cannot overwrite a previous candidate. After successful installed
 acceptance, including uninstall, `verify-installed.ps1` writes
 `.exe.acceptance.json` beside the exact EXE: full source commit, installer
-SHA256 and size, check names, attachment repetition count and completion time.
-It checks the SHA256 sidecar, installed manifest and the EXE hash again before
-recording success. This is a local evidence receipt, not a signed attestation.
-A build without a receipt is unaccepted; the receipt does not prove a real
-model call, general site safety or a clean machine install. Keep the three
-files together. To run acceptance separately against a candidate, set `$setup`
+SHA256 and size, manifest/inventory hashes and totals, check names,
+attachment repetition count and completion time. The trusted PowerShell
+host checks the actual installed payload against the build-side manifest
+anchor **before executing installed Python** and again after runtime tests.
+The EXE hash is checked before each install and before recording success.
+This is a local evidence receipt, not a signed attestation or Authenticode
+signature. Obtain the installer and anchors through a trusted channel;
+hashes from an untrusted source do not certify its identity.
+A build without a receipt is unaccepted; a normal build-host receipt does
+not prove a clean-machine install or real model/site acceptance. Keep the
+four installer/metadata files together. To run acceptance separately against a candidate, set `$setup`
 to its absolute EXE path in the matching source checkout and use:
 
 ```powershell
 & packaging/windows/verify-installed.ps1 -Installer $setup -ExpectedCommit (git rev-parse HEAD)
 ```
 
-The smaller developer option `--without-bundled-browser` needs installed Chrome/Edge.
+The clean-host gate runs the **same EXE and sidecars** on a fresh disposable
+Windows x64 VM with no external Python/Git/pip/compiler. Copy only the
+candidate and the matching trusted checkout's three verification scripts
+(`verify-installed.ps1`, `verify-bundle.ps1`, `upgrade_probe.py`) together.
+The verifier requires no host Python; run PowerShell on that machine with
+the actual 40-character source SHA from the build. Disable external network
+for the offline test (loopback remains available).
 
-The Windows preview workflow builds the full bundle, installs the resulting
-EXE into a fresh path, checks the installed CLI, GUI, DPAPI, runs the
-browser fixture/attachment gate with the **bundled Chromium**, and checks
-uninstall before uploading the installer. No secret is required for these
-checks. A skipped browser check does not qualify as a pass. Manual GUI UX,
-real cloud use, and real portal use are separate evidence.
+```powershell
+& .\verify-installed.ps1 -Installer $setup -ExpectedCommit $commit -RequireCleanHost
+```
+
+This additionally refuses known external build tools on PATH and writes a
+separate `.exe.clean-host.acceptance.json`; the operator must provision the
+fresh VM, since PATH checks alone cannot prove a pristine machine. Do not
+run it on the account with real ReflexMesh data.
+
+The smaller developer option `--without-bundled-browser` needs installed
+Chrome/Edge and is not accepted by this full-bundle gate.
+
+The Windows preview workflow runs the install/refusal/tamper checks, creates
+synthetic settings with a DPAPI-protected dummy key, an admitted-unknown
+SQLite operation and profile/export fixtures in the default data directory,
+uninstalls, reinstalls the exact candidate, verifies settings/key/duplicate
+admission and byte-preservation, then runs the installed CLI, GUI smoke,
+native Job/DPAPI and browser fixture/attachment gates with the **bundled
+Chromium**. After final integrity and uninstall checks, it publishes the
+candidate and its receipt. A failure (including skipped tests) does not
+qualify; no secret is required. The same-candidate reinstall proves neither
+future schema migrations nor upgrade from every earlier preview. Manual GUI
+UX, real cloud use, and real portal use are separate evidence.
 
 ## Acceptance and boundaries
 
 | Criterion | Evidence required |
 | --- | --- |
 | Install on Windows with no separately installed Python/Git/dependencies | Clean-machine install + launch of the actual EXE; workflow smoke alone is not a clean machine |
+| Immutable payload | Independent host verifies manifest anchor, all directories and file hashes pre/post; negative tamper/extra probes; Workbench refuses corrupted bundle |
+| Safe replacement | Refuse registered install and nonempty/protected/junction destination; native uninstall/reinstall preserves synthetic DPAPI settings, ledger and exported data. Cross-version migration not claimed |
 | GUI setup | Real Windows GUI launch, key protection, settings restart; explicit provider check |
 | Existing runtime reuse | Workbench argv/client tests; installed CLI/named-pipe service integration |
 | Attach and export | Verified demo + installed service deny/once smoke + dialog no-auto-OK probe + 3 attach tests × 3 with no skips (export explicitly approved; retained export after cancel) |

@@ -5,6 +5,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $SkipInstalledAcceptance -and (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ReflexMesh.Workbench_is1')) {
     throw 'ReflexMesh is already installed. Use a clean test Windows account/machine.'
 }
+if (-not $SkipInstalledAcceptance -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'ReflexMesh\data'))) {
+    throw 'Existing ReflexMesh data: use a disposable clean test Windows account/machine.'
+}
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Set-Location $repo
 function Find-Python {
@@ -64,3 +67,4 @@ if (-not $SkipInstalledAcceptance) {
 }
 Write-Host "Setup: $installer"
 Write-Host "SHA256: $installer.sha256"
+Write-Host "Manifest anchor: $installer.manifest.sha256"

@@ -136,6 +136,40 @@ class WorkbenchTests(unittest.TestCase):
         (self.root / "manifest.json").write_text("build B")
         self.assertFalse(core.checks_passed(marker, self.root, str(self.chrome)))
 
+    def test_full_integrity_before_and_after_acceptance(self):
+        from reflexmesh.workbench.bundle_integrity import create_bundle_metadata
+
+        bundle = self.root / "app"
+        runner = bundle / "acceptance" / "run_checks.py"
+        runner.parent.mkdir(parents=True)
+        runner.write_text("test")
+        payload = bundle / "runtime.dat"
+        payload.write_bytes(b"one")
+        identity = create_bundle_metadata(bundle, {
+            "source_commit": "a" * 40, "platform": "windows-x64",
+            "python": "3.13.1", "systemone_harness_commit": "b" * 40,
+            "browser_use_commit": "c" * 40, "bundled_browser": True,
+            "packages": [],
+        })
+        expected = identity["manifest_sha256"]
+        result = subprocess.CompletedProcess([], 0, b"", b"")
+        with patch.object(core.subprocess, "run", return_value=result) as run:
+            core.run_checks(bundle, str(self.chrome), expected_manifest_sha256=expected)
+            self.assertIn("-B", run.call_args.args[0])
+        payload.write_bytes(b"two")
+        with patch.object(core.subprocess, "run") as run:
+            with self.assertRaisesRegex(core.WorkbenchError, "целостность"):
+                core.run_checks(bundle, str(self.chrome), expected_manifest_sha256=expected)
+            run.assert_not_called()
+        payload.write_bytes(b"one")
+
+        def mutate(*args, **kwargs):
+            payload.write_bytes(b"two")
+            return result
+        with patch.object(core.subprocess, "run", side_effect=mutate):
+            with self.assertRaisesRegex(core.WorkbenchError, "целостность"):
+                core.run_checks(bundle, str(self.chrome), expected_manifest_sha256=expected)
+
     def test_cli_client_passes_task_via_stdin_and_no_keys(self):
         with patch.object(core.subprocess, "run", return_value=subprocess.CompletedProcess([], 4, b'{"attempt_status":"incomplete"}', b"")) as run:
             result = core.cli_request(self.root, "submit", raw=b"private-task")

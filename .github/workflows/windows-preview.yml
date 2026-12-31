@@ -41,5 +41,6 @@ jobs:
           path: |
             dist/windows-*/ReflexMesh-Setup-*-x64.exe
             dist/windows-*/ReflexMesh-Setup-*-x64.exe.sha256
+            dist/windows-*/ReflexMesh-Setup-*-x64.exe.manifest.sha256
             dist/windows-*/ReflexMesh-Setup-*-x64.exe.acceptance.json
           if-no-files-found: error
