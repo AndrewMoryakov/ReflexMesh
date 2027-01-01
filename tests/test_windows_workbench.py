@@ -116,10 +116,12 @@ class WorkbenchTests(unittest.TestCase):
             for pages in ([valid, valid], [dict(valid, url="about:blank")], []):
                 with self.subTest(pages=pages), patch.object(core, "_discovery", return_value=pages), self.assertRaises(core.WorkbenchError):
                     core.select_tab(self.root, True)
-            with patch.object(core, "_discovery", return_value=[valid]):
-                att, origin = core.select_tab(self.root, True)
-            self.assertEqual(origin, "https://example.test")
-            self.assertEqual(att.target_id, valid["id"])
+            flyout = {"type": "page", "id": "b" * 32, "url": "edge://downloads/hub"}
+            for pages in ([valid], [flyout, valid]):
+                with self.subTest(pages=pages), patch.object(core, "_discovery", return_value=pages):
+                    att, origin = core.select_tab(self.root, True)
+                    self.assertEqual(origin, "https://example.test")
+                    self.assertEqual(att.target_id, valid["id"])
 
     def test_attachment_gate_invalidated_by_new_browser_or_build(self):
         (self.root / "manifest.json").write_text("build A")

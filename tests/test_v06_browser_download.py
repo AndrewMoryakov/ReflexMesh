@@ -5,6 +5,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,6 +47,15 @@ class DownloadObservation(unittest.TestCase):
         self.assertEqual(evidence["attempt_status"], "incomplete")
         self.assertEqual(json.loads((self.run / "result.json").read_text()), self.result)
         self.assertEqual(self.inspect()["expected_sha256_match"], "unknown")
+
+    def test_file_written_after_creation_is_still_the_same_file(self):
+        # A browser creates a download first and fills it later. On Windows the path and the
+        # open handle then report different st_ctime, which is not a change of the file.
+        self.file.unlink()
+        with open(self.file, "wb") as stream:
+            time.sleep(.1)
+            stream.write(self.data)
+        self.assertEqual(self.inspect()["file_status"], "observed_stable")
 
     def test_digest_mismatch_and_fake_pdf_do_not_pass(self):
         self.file.write_bytes(b"<html>Session expired</html>")

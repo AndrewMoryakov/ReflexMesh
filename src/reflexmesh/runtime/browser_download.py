@@ -44,13 +44,20 @@ def _identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _same_file(by_path, by_handle) -> bool:
+    # On Windows, CPython reports creation time as st_ctime for a path and change time for
+    # an open handle, so ctime is comparable only between two identities read the same way.
+    fields = 4 if os.name == "nt" else 5
+    return by_path[:fields] == by_handle[:fields]
+
+
 def _open_regular(path: Path):
     before = _regular(path)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         inside = os.fstat(fd)
-        if not stat.S_ISREG(inside.st_mode) or _identity(before) != _identity(inside):
+        if not stat.S_ISREG(inside.st_mode) or not _same_file(_identity(before), _identity(inside)):
             raise DownloadEvidenceError("file_changed")
         return os.fdopen(fd, "rb")
     except BaseException:
@@ -199,7 +206,8 @@ def _digest(path: Path, expected_identity, deadline: float):
     prefix = b""
     tail = b""
     with _open_regular(path) as stream:
-        if _identity(os.fstat(stream.fileno())) != expected_identity:
+        opened = _identity(os.fstat(stream.fileno()))
+        if not _same_file(expected_identity, opened):
             raise DownloadEvidenceError("file_changed")
         while True:
             if time.monotonic() >= deadline:
@@ -214,7 +222,7 @@ def _digest(path: Path, expected_identity, deadline: float):
                 prefix = chunk[:8]
             tail = (tail + chunk)[-1024:]
             sha.update(chunk)
-        if _identity(os.fstat(stream.fileno())) != expected_identity:
+        if _identity(os.fstat(stream.fileno())) != opened:
             raise DownloadEvidenceError("file_changed")
     if _identity(_regular(path)) != expected_identity or total != expected_identity[2]:
         raise DownloadEvidenceError("file_changed")

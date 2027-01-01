@@ -104,11 +104,13 @@ def _directory(st):
             & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
-def _same_file(first, last):
+def _same_file(first, last, *, path_to_handle=False):
+    # On Windows, CPython reports creation time as st_ctime for a path and change time for
+    # an open handle, so ctime is comparable only between two results read the same way.
     return (_regular(last) and first.st_dev == last.st_dev
             and first.st_ino == last.st_ino and first.st_size == last.st_size
             and first.st_mtime_ns == last.st_mtime_ns
-            and first.st_ctime_ns == last.st_ctime_ns)
+            and ((path_to_handle and os.name == "nt") or first.st_ctime_ns == last.st_ctime_ns))
 
 
 def _read_file(path, *, limit=None, digest_only=False):
@@ -118,7 +120,8 @@ def _read_file(path, *, limit=None, digest_only=False):
     if limit is not None:
         _require(before.st_size <= limit, f"Metadata too large: {path.name!r}")
     with path.open("rb") as stream:
-        _require(_same_file(before, os.fstat(stream.fileno())),
+        opened = os.fstat(stream.fileno())
+        _require(_same_file(before, opened, path_to_handle=True),
                  f"Payload file changed before reading: {path.name!r}")
         if digest_only:
             result = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -126,7 +129,7 @@ def _read_file(path, *, limit=None, digest_only=False):
             result = stream.read(limit + 1 if limit is not None else -1)
             if limit is not None:
                 _require(len(result) <= limit, f"Metadata too large: {path.name!r}")
-        _require(_same_file(before, os.fstat(stream.fileno())),
+        _require(_same_file(opened, os.fstat(stream.fileno())),
                  f"Payload file changed during reading: {path.name!r}")
     _require(_same_file(before, path.lstat()),
              f"Payload file changed during reading: {path.name!r}")
