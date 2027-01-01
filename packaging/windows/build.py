@@ -87,7 +87,7 @@ def runtime(source: Path, dest: Path):
     for name in ("python.exe", "pythonw.exe", "python313.dll", "python3.dll", "LICENSE.txt"):
         shutil.copy2(source / name, dest / name)
     for file in source.glob("vcruntime*.dll"):
-        shutil.copy2(file, dest / file)
+        shutil.copy2(file, dest / file.name)
     (dest / "Lib" / "site-packages").mkdir(exist_ok=True)
 
 
