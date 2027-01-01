@@ -10,6 +10,56 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from reflexmesh.runtime.browser_download import DownloadEvidenceError, inspect_download, run_inspect_download
+from reflexmesh.runtime.browser_download_note import DownloadNoteProvider, download_summary
+
+
+class DownloadNoteForDecision(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+
+    def add(self, name, data=b"x"):
+        (self.folder / name).write_bytes(data)
+
+    def test_nothing_to_report_adds_nothing(self):
+        self.assertIsNone(download_summary(None))
+        self.assertIsNone(download_summary(self.folder / "missing"))
+        (self.folder / "directory").mkdir()
+        self.add(".com.google.Chrome.a1b2c3")
+        self.add("reserved.pdf", b"")
+        self.assertIsNone(download_summary(self.folder))
+
+    def test_counts_and_known_types_without_names(self):
+        self.add("Ivanov 40817810.PDF")
+        self.add("statement.40817810")
+        self.add("J.Smith")
+        self.add("noextension")
+        summary = download_summary(self.folder)
+        self.assertEqual((summary["saved"], summary["in_progress"]), (4, 0))
+        self.assertEqual(summary["types"], ["other", "pdf"])
+        for private in ("ivanov", "40817810", "smith"):
+            self.assertNotIn(private, json.dumps(summary).lower())
+
+    def test_unfinished_file_is_not_reported_as_saved(self):
+        self.add("statement.pdf.crdownload")
+        summary = download_summary(self.folder)
+        self.assertEqual((summary["saved"], summary["in_progress"], summary["types"]), (0, 1, []))
+
+    def test_only_the_request_carries_the_note_and_only_for_this_attempts_files(self):
+        shown = []
+        inner = SimpleNamespace(decide=lambda state, questions: shown.append(state), model="m")
+        self.add("january.pdf")  # left by an earlier attempt of the same session
+        provider = DownloadNoteProvider(inner, SimpleNamespace(download_dir=self.folder))
+        state = {"goal": "g", "observation": {"summary": "page"}}
+        provider.decide(state, {})
+        self.assertIs(shown[0], state)
+        self.add("february.csv")
+        provider.decide(state, {})
+        self.assertEqual(shown[1]["observation"]["downloads"]["saved"], 1)
+        self.assertEqual(shown[1]["observation"]["downloads"]["types"], ["csv"])
+        self.assertEqual(state, {"goal": "g", "observation": {"summary": "page"}})  # the harness's copy is untouched
+        self.assertEqual(provider.model, "m")
 
 
 class DownloadObservation(unittest.TestCase):

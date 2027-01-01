@@ -1025,7 +1025,10 @@ class BrowserRun:
         try:
             controlled = self._environment()
             space = browser_action_space(self.task.permissions)
-            counting = CountingProvider(self.provider, self.gate, journal, model=self.action_provider in MODEL_PROVIDERS)
+            from reflexmesh.runtime.browser_download_note import DownloadNoteProvider
+
+            counting = CountingProvider(DownloadNoteProvider(self.provider, self.adapter), self.gate, journal,
+                                        model=self.action_provider in MODEL_PROVIDERS)
             if self.format_retries and self.action_provider == "chat":
                 counting = FormatRetryProvider(counting, self.format_retries)
             try:

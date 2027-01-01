@@ -171,6 +171,10 @@ def fx(kind: str, port: int) -> bytes | None:
                   "if(confirm('Apply this synthetic change?')) "
                   "await fetch('/fx/hit/confirm-accepted', {method:'POST'}); });</script>")
         return page("Confirm gate", '<button id="arm">Open confirmation</button>' + script)
+    if kind == "rotating-export":    # the export link gets a new one-time address after each click
+        script = ("<script>const a = document.getElementById('get'); let n = 1;"
+                  " a.addEventListener('click', () => setTimeout(() => { a.href = '/fx/export?t=' + (++n); }, 0));</script>")
+        return page("Export desk", '<a id="get" href="/fx/export?t=1">Export statement</a>' + script)
     if kind == "twins":      # F02: two forms whose buttons have the same role and name
         forms = "".join(f'{hit}<input type="hidden" name="word" value="{w}"><button type="submit">Send</button></form>'
                         for w in ("first", "second"))
@@ -355,6 +359,15 @@ class Handler(BaseHTTPRequestHandler):
             body = f11(parts.path.split("/")[2], self.server.server_port, parse_qs(parts.query).get("port", [""])[0])
             if body is not None:
                 return self._send(200, body)
+        if parts.path == "/fx/export":
+            body = statement_pdf()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", 'attachment; filename="rotating.pdf"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if parts.path.startswith("/fx/"):
             body = fx(parts.path.split("/")[2], self.server.server_port)
             if body is not None:

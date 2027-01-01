@@ -304,6 +304,40 @@ class GenericPath(BrowserCase):
         self.assertEqual(evidence["document_identity"], "unknown")  # fixture oracle, not runtime, knows the document
         self.assertEqual(next(r for r in result["verification"] if r["id"] == "runtime.ownership")["status"], "unknown")
 
+    def test_attached_download_is_told_to_the_model(self):
+        """A download leaves the page unchanged, so the decision model has to be told about the file."""
+        process, _, attachment = self._operator_browser("/documents/fixture-login", "/documents")
+        task = self.task(start="/must-not-navigate", goal="Download the synthetic statement for account 125.",
+                         permissions=["click", "wait"])
+        seen = []
+        provider = label_script([{"action": "click", "element": "Скачать выписку ИЛС"}, {"action": "wait"},
+                                 {"action": "finish"}], record=seen)
+        run = BrowserRun(task, chrome=None, provider_factory=lambda: (provider, "script:label", None),
+                         action_provider="script", out_dir=Path(self.out.name) / "told", attachment=attachment)
+        result = run.run()
+        shown = [json.loads(row)[0]["observation"] for row in seen]
+        self.assertGreaterEqual(len(shown), 3, result)
+        self.assertNotIn("downloads", shown[0])
+        self.assertEqual(shown[-1].get("downloads", {}).get("saved"), 1, shown[-1])
+        self.assertEqual(shown[-1]["downloads"]["types"], ["pdf"])
+        self.assertNotIn("fixture-statement", json.dumps([row.get("downloads") for row in shown]))
+        self.assertIsNone(process.poll())
+
+    def test_attached_download_note_does_not_let_a_changed_link_export_twice(self):
+        """The export link takes a new address after the click and the page looks the same. Chosen twice in a row,
+        it is still one export: what the model is told about the file is not part of the observation."""
+        process, _, attachment = self._operator_browser("/fx/rotating-export", "/fx/rotating-export")
+        task = self.task(start="/must-not-navigate", goal="Export the synthetic statement.",
+                         permissions=["click", "wait"])
+        click = {"action": "click", "element": "Export statement"}
+        run = BrowserRun(task, chrome=None,
+                         provider_factory=lambda: (label_script([click, click]), "script:label", None),
+                         action_provider="script", out_dir=Path(self.out.name) / "rotating", attachment=attachment)
+        result = run.run()
+        self.assertEqual([r["path"] for r in SITE.REQUESTS].count("/fx/export"), 1, result)
+        self.assertEqual([a["operation"] for a in result["actions"]].count("click"), 1, result["actions"])
+        self.assertEqual(result["attempt_status"], "incomplete")
+
     def test_retained_attached_export_is_inspectable_after_chain_cancel(self):
         """Native gate: a real synthetic export, same-session handoff and confirmed detach.
 
