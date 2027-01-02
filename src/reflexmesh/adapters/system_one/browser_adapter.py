@@ -39,6 +39,10 @@ BLANK_URLS = ("", "about:blank")
 BLANK_RETRIES, BLANK_WAIT = 6, 0.5
 PROFILE_PREFIX = "browser-use-user-data-dir-reflexmesh-"
 MAX_ELEMENTS = 200
+READ_LIMIT = 2000   # how many nodes the harness labels; `within_limit` then keeps MAX_ELEMENTS of them
+# Listed by Browser Use, but on their own the cells and rows of a data table do nothing.
+PASSIVE_ROLES = frozenset({"cell", "gridcell", "row", "columnheader", "rowheader"})
+PASSIVE_TAGS = frozenset({"td", "th", "tr"})
 MAX_TEXT_CHARS = 8000
 KILLED_CALL_SECONDS = 2.0   # each call into the driver after the watchdog stopped it
 ATTACH_DETACH_SECONDS = 7.0  # Browser Use stop also drains its event bus (up to 5 s)
@@ -235,6 +239,41 @@ def form_submission(node, page_url: str) -> tuple | None:
     method = str(attrs.get("formmethod") or fattrs.get("method") or "get").upper()
     action = attrs.get("formaction") or fattrs.get("action") or page_url
     return method, urljoin(page_url, action)
+
+
+def _bare_cell(node) -> bool:
+    """A table cell or row with nothing that says it can be acted on."""
+    tag = str(getattr(node, "tag_name", "") or "").lower()
+    role = str(getattr(getattr(node, "ax_node", None), "role", "") or "").lower()
+    if role not in PASSIVE_ROLES and not (tag in PASSIVE_TAGS and role in ("", "none", "generic")):
+        return False
+    attrs = getattr(node, "attributes", None) or {}
+    if str(attrs.get("role") or "").lower() not in ("", *PASSIVE_ROLES):   # a cell declared to be a button, say
+        return False
+    if "onclick" in attrs or "tabindex" in attrs or str(attrs.get("contenteditable", "false")).lower() != "false":
+        return False
+    if getattr(node, "has_js_click_listener", False):
+        return False
+    return getattr(getattr(node, "snapshot_node", None), "cursor_style", None) != "pointer"
+
+
+def within_limit(candidates: dict, nodes: dict, limit: int = MAX_ELEMENTS) -> dict:
+    """The harness lists nodes in page order and table cells and rows count like buttons, so on a long table the
+    controls after them were never offered, and scrolling did not help while they stayed on screen. Past the limit
+    bare cells and rows go last; up to the limit nothing changes. Page order is kept."""
+    elements = candidates.get("elements") or {}
+    if len(elements) <= limit:
+        return candidates
+    fields = candidates.get("text_fields") or {}
+    # stable sort: page order inside each group
+    ranked = sorted(elements, key=lambda key: key not in fields and _bare_cell(nodes.get(int(key))))
+    kept = set(ranked[:limit])
+    result = dict(candidates)
+    result["elements"] = {key: label for key, label in elements.items() if key in kept}
+    if "text_fields" in result:
+        result["text_fields"] = {key: label for key, label in result["text_fields"].items()
+                                 if key in kept or key not in elements}
+    return result
 
 
 def action_identity(prepared: "PreparedBrowserAction") -> str:
@@ -565,6 +604,7 @@ class GenericBrowserAdapter:
         self._sink = None
         self._table: dict[tuple[str, str], Target] = {}
         self._observation_id = 0
+        self._over_limit = False   # the last capture had more elements than an observation lists
         self._doc: dict = {}
         self.report: dict = {}
         self._pending_effect: dict | None = None
@@ -633,7 +673,7 @@ class GenericBrowserAdapter:
                     start_url=None if self.attachment is not None else self.task.start_url, user_data_dir=self.profile_dir,
                     attachment_target=self.attachment.target_id if self.attachment else None,
                     origin_allowed=self._origin_allowed,
-                    text_chars=MAX_TEXT_CHARS + self._secrets.max_length, max_elements=MAX_ELEMENTS,
+                    text_chars=MAX_TEXT_CHARS + self._secrets.max_length, max_elements=READ_LIMIT,
                     text_values={s.reference: s.reference for s in self.task.slots})
         return self.backend
 
@@ -762,6 +802,12 @@ class GenericBrowserAdapter:
         session = backend._session
         state = await session.get_browser_state_summary(include_screenshot=False, cached=True)
         nodes = await session.get_selector_map()
+        read = obs.candidates
+        obs.candidates = within_limit(read, nodes)
+        self._over_limit = obs.candidates is not read
+        settings = (obs.fields or {}).get("set")
+        if self._over_limit and settings:
+            obs.fields["set"] = settings[:MAX_ELEMENTS]   # the harness now names values past the limit too
         cdp = await session.get_or_create_cdp_session()
         tree = await cdp.cdp_client.send.Page.getFrameTree(session_id=cdp.session_id)
         frame = tree["frameTree"]["frame"]
@@ -1036,7 +1082,8 @@ class GenericBrowserAdapter:
         info = getattr(state, "page_info", None)
         below, above = int(getattr(info, "pixels_below", 0) or 0), int(getattr(info, "pixels_above", 0) or 0)
         reasons = []
-        if unreachable and len(considered) >= MAX_ELEMENTS:
+        # A kept node can still be withheld below (a field no slot fits), so the count alone is not proof.
+        if unreachable and (self._over_limit or len(considered) >= MAX_ELEMENTS):
             reasons.append("control_limit")
         if text_cut:
             reasons.append("text_truncated")

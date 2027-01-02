@@ -1095,6 +1095,19 @@ class FChecks(BrowserCase):
         self.assertEqual(rows["note_saved"], "fail")
         self.assertEqual((result["attempt_status"], result["stop_reason"]), ("failed", "postcondition_failed"))
 
+    def test_f10_table_cells_do_not_push_a_link_out_of_the_observation(self):
+        """F10: a statement link after a 60 row table. Cells and rows are listed as candidates too, and counted like
+        links they filled the whole observation before the link was reached."""
+        steps = [{"action": "click", "element": "Export statement"}, {"action": "finish"}]
+        # No type_text permission: the input under the table takes one of the 200 places and is then not offered.
+        self.start(self.fx_task("table", permissions=["navigate", "click", "scroll", "wait"]), label_script(steps)).run()
+        offered = self.offered()[0]
+        self.assertIn(("click", "Export statement"), offered)
+        self.assertIn(("click", "Receipt 60"), offered)
+        observed = next(r for r in self.trace() if r["kind"] == "observed")["coverage"]
+        self.assertIn("control_limit", observed["reasons"])
+        self.assertIn("/fx/table-done", [request["path"] for request in SITE.REQUESTS])
+
     def test_f10_a_target_past_the_observation_limit_is_reported_and_handed_off_not_guessed(self):
         """F10: 300 links in one screen, more than one observation lists, so scrolling cannot reach the rest. The
         observation says so, and the attempt hands off rather than acting on something else."""

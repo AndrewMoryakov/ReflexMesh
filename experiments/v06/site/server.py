@@ -186,6 +186,13 @@ def fx(kind: str, port: int) -> bytes | None:
     if kind == "partner":
         return page("Partner desk", hit.replace("/fx/hit/partner", "/fx/hit/popup") +
                     '<label for="word">Word</label><input id="word" name="word" type="text"><button type="submit">Send word</button></form>')
+    if kind == "table":      # F10: data-table cells and rows must not take the place of the controls after them
+        rows = "".join(f"<tr><td>2026-03-{1 + i % 28:02d}</td><td>Card payment {i}</td><td>-{100 + i}.50</td>"
+                       f'<td><a href="/fx/table?receipt={i}">Receipt {i}</a></td></tr>' for i in range(1, 61))
+        return page("Operations", f'<table>{rows}</table><p><a href="/fx/table-done">Export statement</a></p>'
+                    '<p><input aria-label="Go to page"></p>')
+    if kind == "table-done":
+        return page("Done", "<p>Done</p>")
     if kind == "dense":      # F10: more links in one screen than one observation lists
         links = "".join(f'<a href="/fx/dense?n={n}" style="font-size:6px;margin:1px">Item {n}</a>' for n in range(1, 301))
         return page("Dense", f'<div style="display:flex;flex-wrap:wrap;width:1000px">{links}</div>')
