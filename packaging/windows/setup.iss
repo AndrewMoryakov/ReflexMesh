@@ -185,11 +185,11 @@ begin
   Result := CompareText(Current, Drive + '\') = 0;
 end;
 
-function OverlapsProtected(const Path, Protected: String): Boolean;
+function OverlapsProtected(const Path, Guarded: String): Boolean;
 var
   Root: String;
 begin
-  Root := RemoveBackslashUnlessRoot(Protected);
+  Root := RemoveBackslashUnlessRoot(Guarded);
   // If a protected path itself is redirected/aliased or cannot be inspected,
   // there is no reliable lexical separation between it and the destination.
   Result := not SafePhysicalPath(Root);
